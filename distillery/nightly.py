@@ -206,11 +206,15 @@ def candidates(min_tracks=None, verbose=False):
     min_tracks = min_tracks or config.NIGHTLY_MIN_TRACKS
     con = sqlite3.connect(f"file:{config.ESSENTIA_DB}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
+    cols = {r[1] for r in con.execute("PRAGMA table_info(tracks)")}
+    speech_cols = {"chords_changes_rate", "dynamic_complexity"} <= cols
+    extra = (", AVG(chords_changes_rate) AS ccr, AVG(dynamic_complexity) AS dc"
+             if speech_cols else "")
     # genre lives on the track rows; an album counts as excluded if ANY of its tracks
     # carries an excluded genre, which is what catches a podcast feed tagged unevenly
-    rows = con.execute("""
+    rows = con.execute(f"""
         SELECT tag_artist AS artist, tag_album AS album, COUNT(*) AS n,
-               GROUP_CONCAT(DISTINCT LOWER(COALESCE(tag_genre,''))) AS genres
+               GROUP_CONCAT(DISTINCT LOWER(COALESCE(tag_genre,''))) AS genres{extra}
         FROM tracks
         WHERE status='ok' AND tag_album IS NOT NULL AND TRIM(tag_album) <> ''
           AND tag_artist IS NOT NULL AND TRIM(tag_artist) <> ''
@@ -220,12 +224,15 @@ def candidates(min_tracks=None, verbose=False):
 
     excluded_names = _excluded_names()
     recent = recent_albums()
-    out, skipped = [], {"genre": 0, "excluded": 0, "cooldown": 0}
+    out, skipped = [], {"genre": 0, "speech": 0, "excluded": 0, "cooldown": 0}
     for r in rows:
         artist, album = r["artist"], r["album"]
         genres = (r["genres"] or "").lower()
         if any(g and g in genres for g in config.EXCLUDED_GENRES):
             skipped["genre"] += 1
+            continue
+        if speech_cols and sounds_like_speech(r["ccr"], r["dc"]):
+            skipped["speech"] += 1
             continue
         hay = f"{artist} {album}".lower()
         if any(x in hay for x in excluded_names):
@@ -237,9 +244,28 @@ def candidates(min_tracks=None, verbose=False):
         out.append({"artist": artist, "album": album, "n": r["n"]})
     if verbose:
         print(f"  {len(out)} eligible albums "
-              f"(skipped {skipped['genre']} by genre, {skipped['excluded']} by name, "
-              f"{skipped['cooldown']} in cooldown)")
+              f"(skipped {skipped['genre']} by genre, {skipped['speech']} as speech, "
+              f"{skipped['excluded']} by name, {skipped['cooldown']} in cooldown)")
     return out
+
+
+def sounds_like_speech(chord_change_rate, dynamic_complexity):
+    """Is this album talk rather than music, judged from its audio?
+
+    Genre tags miss a lot: Bill Cosby's "Revenge" has no genre tag and Dion
+    McGregor's sleep-talking records are "Unclassifiable", and both got distilled —
+    Demucs finds "drums" in laughter and applause. Speech has no stable harmony, so
+    Essentia's chord detector flips constantly (album mean chord-change rate ~0.16
+    for tagged comedy and audiobooks vs ~0.07 for music), and it is far more dynamic
+    (complexity ~8.7 vs ~5.0). On the 1,645-album collection index this catches 63
+    of 70 tagged comedy/spoken albums; most of the 14 "music" albums it also takes
+    are untagged speech (lectures, stand-up, a nature-sounds sampler).
+    """
+    if chord_change_rate is None:
+        return False
+    c = float(chord_change_rate)
+    d = float(dynamic_complexity or 0.0)
+    return c >= 0.145 or (c >= 0.115 and d >= 7.5)
 
 
 def pick(seed=None, min_tracks=None, verbose=True):

@@ -10,6 +10,7 @@ pedalboard>=0.9        # effects: LadderFilter, Reverb, Delay, Bitcrush, PitchSh
 numpy>=2.0
 scipy>=1.11
 soundfile>=0.12
+soxr>=0.3              # VHQ resampling for loop retime and speed changes
 
 # Optional. atproto and Mastodon.py are only needed to post; fonttools lets the video
 # check that the caption font can actually render an album's title, and fall back when

@@ -55,7 +55,7 @@ git clone https://github.com/jeffehobbs/distillery
 cd distillery
 python3.12 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
-./run.sh selftest          # 176 checks; no album, network or models needed
+./run.sh selftest          # 220+ checks; no album, network or models needed
 ```
 
 `run.sh` looks for an interpreter in this order: `$DISTILLERY_PYTHON`, `./.venv`, then
@@ -180,6 +180,36 @@ Override with `--length sketch|single|extended|long`, `--minutes N`, or `--bars 
 that's the precedence order. Named forms and explicit durations are exact to the bar at
 any tempo: `--length long` is 9:00 whether the piece runs at 104 or 144 BPM.
 
+Sections are allocated in whole **4-bar phrases** once the piece is long enough, so
+changes land on the phrase grid; the odd bars go to the outro.
+
+## Shape: variant, intro, ending, kit, fills
+
+Every nightly piece used to be the same seven sections with the same energy curve, the
+same synth kit and the same opening — eight bars of drone alone, then eight of muffled
+kick. The album changed; the piece didn't. Now each run rolls its own shape from the
+seed (on a separate stream, so forcing one choice leaves the rest of that seed's piece
+alone):
+
+| choice | options |
+|---|---|
+| **variant** | `classic`, `early-drop` (peak first, then build again), `slow-burn` (no breakdown), `two-peaks`; `punch` for sketches |
+| **intro** | `cold` (the album's drums alone, dry, full range), `kit` (synth kick + hats, album joins), `filter` (album loop opening from 500 Hz), `roll` (album loop beat-repeating into the drop), `texture` (the album's melodic stem over a radio-thin loop) |
+| **ending** | `button` (one final hit on the downbeat), `echo-out`, `tape-stop`, `solo` (the album's drums alone to the end), `fade` |
+| **groove** | `four`, `broken` (one of five syncopated kick patterns), `half`, `none` (no synth kick — the album's drums carry the beat, full range) |
+| **kit** | kick pitch/decay/click/drive, hats (`eighths`, `sixteenths`, `open`, `shaker`, none), backbeat (`clap`, `snare`, `rim`, none), swing, bed level |
+
+The intro features one loop — the **lead**, picked for loopability, density, brightness
+and how prominent the drums were in the original — and it plays on for a few bars after
+the intro, so the kit lands under the album rather than replacing it.
+
+**Fills** mark phrase ends: almost always at a section change, sometimes at an 8-bar
+line inside one — a beat-repeat roll, a snare roll into a peak, a reversed beat, a gated
+half-bar, or the kick dropping out.
+
+Force any of these to audition it: `--variant`, `--intro`, `--ending`, `--groove`
+(`--intro drone` brings back the old opening).
+
 ## Tempo
 
 `--bpm auto` is the default. It picks the tempo needing the **least resampling for this
@@ -223,8 +253,17 @@ Plain resampling, not phase-vocoder stretching: transient smearing is worst on
 percussion, and the pitch shift that rides along with a modest tempo change is
 inaudible on drums. Half- and double-time are allowed, picking whichever of `r`, `2r`
 or `r/2` is closest to 1.0 in log space, so an 84 BPM breakbeat becomes a half-time
-loop rather than being dragged to a crawl. Each loop is then snapped to an exact whole
-number of target-tempo beats, so everything stays phase-locked to the bed's grid.
+loop rather than being dragged to a crawl. Each loop is resampled **once**, straight to
+an exact whole number of target-tempo beats, so everything stays phase-locked to the
+bed's grid.
+
+The resampler is **soxr** (VHQ). It used to be linear interpolation, run twice, which
+took −2.6 dB off 8–12 kHz, −5.1 dB off 12–16 kHz and −7.6 dB off 16–20 kHz — the
+cymbals and hats, on every loop. The loop is resampled together with its post-roll and
+the wrap crossfade is made afterwards, at the target tempo. (The old path crossfaded
+the retimed loop's head with itself, an equal-power fade of a signal against its own
+copy: +3 dB over the first 25 ms of every repeat.) Pools cut by the old cutter are
+recut automatically (`LOOP_CUT_VERSION`).
 
 ## The bed
 
@@ -232,10 +271,10 @@ All synthesized, tuned to the album's key:
 
 | voice | synthesis |
 |---|---|
-| kick | sine with an exponential pitch drop 118 → 42 Hz, HP'd click, soft-clipped; a muffled variant while energy is low |
+| kick | sine with an exponential pitch drop (start, end, decay, click and drive rolled per run), soft-clipped; a muffled variant while energy is low; four-on-the-floor, broken, half-time or absent |
 | bass | a bassline designed per run — see below |
-| hats | band-passed noise, offbeat 8ths, 16ths creeping in as energy rises |
-| clap | four noise bursts 9–30 ms apart, band-passed, into reverb |
+| hats | band-passed noise: offbeat 8ths (16ths creeping in), straight 16ths, open hats, a shaker, or none; swung per run |
+| backbeat | a clap (four noise bursts 9–30 ms apart, into reverb), a snare (noise + pitched body), a rim, or none |
 | perc / rim | brighter noise blips and a two-tone rim on syncopated 16ths |
 | drone | three detuned saws, slow attack, LFO'd lowpass, 4.2 s reverb, widened, in 8-bar sustains |
 | wash | lowpassed noise breathing on a 17 s / 41 s LFO pair |
@@ -309,9 +348,11 @@ reason above: every texture is rooted on the same note.
 pedalboard takes `(samples, channels)` float32 — the same layout used everywhere here —
 so buffers pass through untransposed.
 
-**Always on.** Every loop is shaped by a resonant `LadderFilter` lowpass, with
-resonance easing off as energy rises, and the distant loops in quiet sections go
-through `Chorus` → `Reverb`.
+**Always on.** Every loop below energy 0.7 is shaped by a `LadderFilter` lowpass (from
+~4 kHz, with a little resonance that eases off as energy rises), and loops in quieter
+sections get a short room on a send high-passed at 350 Hz. That send replaced a
+`Chorus` → `Reverb` insert, which smeared every transient and piled reverb into the
+low-mids.
 
 **Delights.** Two or three effects are rolled per run, placed at real bar positions,
 recorded in the plan and printed in the report, so a run you like is reproducible from
@@ -320,11 +361,17 @@ its seed:
 | delight | what it does |
 |---|---|
 | `filter-sweep` | resonant lowpass closing 16 k → 600 Hz over the 8 bars into the climax |
-| `reverb-throw` | wet-only reverb on the last bar before a transition |
+| `reverb-throw` | wet-only reverb on the last bar before a breakdown or the climax |
 | `dub-echo` | feedback `Delay` throw coming out of a breakdown, lowpassed |
 | `drum-crush` | `Bitcrush` + `Distortion` on the loop bus under the climax, peak-matched so a drive stage can't take the master's headroom |
-| `phaser-drift` | slow phaser over the atmosphere bed |
+| `phaser-drift` | slow phaser over the texture and atmosphere |
 | `tape-warp` | `PitchShift` + chorus drift on the loops in a breakdown |
+| `beat-repeat` | the bar before the climax rolls: two beats, then 8ths, then 16ths and 32nds |
+| `mute-drop` | a beat (or two) of near-silence before the climax, filled by a reverb tail |
+| `half-time` | two bars of the album's drums at half speed opening the breakdown |
+
+Delights are placed by section **role** (the climax, the breakdown, the first peak), so
+they find their spot in any variant.
 
 Time-varying filters keep plugin state across chunks (`reset=False`), which is what
 stops a sweep clicking at chunk seams. A delight that raises is caught and logged, so it
@@ -338,10 +385,14 @@ against the master on well-recorded albums:
 
 | bus | vs mix |
 |---|---|
-| synth bed | −1 to −2.5 dB |
-| **borrowed drum loops** | **−2.6 to −3.5 dB** |
-| texture | −16 to −19 dB |
-| drone + wash | −27 dB |
+| **borrowed drum loops** | **−1.5 to −3.1 dB** |
+| synth bed | −4.2 to −4.9 dB (varies per run with the kit's bed level) |
+| texture | −11 to −21 dB (forward in breakdowns) |
+| drone + wash | −25 to −30 dB |
+
+(On The Corner, Bumps and Ron Miles at the nightly length, October 2026. The synth bed
+used to sit level with or ahead of the loops; now the album's drums are the loudest
+thing in the mix.)
 
 The self-test asserts that drum content leads every section that has drums, that
 texture sits at least 8 dB under the mix and 4 dB under the loops, and that the loops
@@ -369,23 +420,65 @@ Several things work together to keep the mix from silting up in the low end:
 * **Short asymmetric event fades** — a quarter to three-quarters of a beat, fast in and
   slower out, so each loop is struck rather than faded in.
 * **Transient shaping on the loop bus**: a fast envelope follower minus a slow one, used
-  as gain. It is level-compensated, so it changes shape rather than loudness.
-* **A master tilt EQ**: +3 dB above 4 kHz, −2 dB below 150 Hz.
+  as gain. It is level-compensated, so it changes shape rather than loudness. Light
+  (0.3) now that the loops' real transients survive (see below).
+* **Parallel compression on the loop bus**: a hard-compressed copy blended in at 40%,
+  level-matched — more body under the same attacks. It runs before the build envelope,
+  so it can't flatten the build.
+* **Top loops**: only drum lane 0 keeps its body. Lanes 1–3 are high-passed at 220 /
+  380 / 550 Hz, the way layered breaks are normally built: four full-range loops from
+  four songs stacked their kick bodies, toms and Demucs bleed into the same band, and
+  the loop bus measured 67–77% low-mid in a climax with its filter fully open.
+* **A de-mud bell on the loop bus**: −3 dB at 320 Hz, where Demucs drum stems carry
+  their bleed.
+* **An adaptive master EQ**: see Mastering.
 
-Snappy transients mean a high crest factor, so the master limiter shaves 6.5 dB of peak
-*relative to the mix's own peak* before peak-normalizing. Shaving relative to the mix
-keeps it transient-only, which leaves section-to-section dynamics intact.
+## Loop files keep their peaks
+
+Loops are normalized to −18 dBFS RMS. Acoustic drums have a crest factor of 19–24 dB
+(medians measured across five albums), so their peaks land above full scale — and the
+loops used to be written as 24-bit integer WAVs, which clamp. 142 of 144 On The Corner
+loops had their loudest hits hard-clipped, by up to 6 dB on the peakiest albums. Loops
+are now written as float, and a genuinely peaky loop is brought down to 22 dB of crest
+by the clean limiter at render time (wrap-aware, so the seam stays smooth).
+
+## Mastering
+
+The mix's **tonal balance is fitted per render**. Every render measured the same
+lopsided way — a hump at 250 Hz up to 17 dB over the 1 kHz octave, an empty 1–2 kHz
+where a snare's crack lives, and cymbals at or above the midrange — and the albums run
+from murky (Fela) to glassy (On The Corner), so no fixed tilt suits them all. Four bands
+(a low shelf at 90 Hz, bells at 300 Hz and 1.6 kHz, a high shelf at 5 kHz) are fitted by
+bounded least squares to a target octave balance — the median of 24 dance tracks from
+the collection (Four Tet, Aphex Twin, LCD Soundsystem, Underworld, Daft Punk and others),
+measured, not assumed — and applied at 60% strength
+(`DISTILLERY_TONAL`; 0 brings back the old fixed tilt). The report records the gains.
+
+The whole mix is then gained by **one scalar** to −14 LUFS integrated
+(`DISTILLERY_LUFS`) into a lookahead **true-peak limiter** with a −1 dBTP ceiling — but
+the limiter is never allowed to take more than 6 dB off the peaks; a peaky album lands a
+little quieter instead of being crushed. One scalar for the whole piece leaves
+section-to-section dynamics, the build, intact.
+
+Renders used to be peak-normalized after a fixed 6.5 dB "shave": they landed anywhere
+from −13.8 to −17 LUFS depending on the album, with true peaks up to +0.3 dBTP. The old
+limiter could also step its gain between adjacent samples (up to 0.27 on a hard onset,
+~1.4 dB on a real mix); the new one ramps over its lookahead and releases
+exponentially (the design mashup-app uses).
 
 ## Building excitement
 
-Five things move together across the piece, so it reads as one climb rather than "more
-loops appear":
+Several things move together across the piece, so it reads as one climb rather than
+"more loops appear":
 
-* **layers** 0 → 4 concurrent sample loops
-* **lowpass on loops** 1.5 kHz → 19 kHz, the classic filter-opening build
+* **layers** 1 → 4 concurrent sample loops
+* **lowpass on loops** ~4 kHz → fully open by energy 0.7. It used to run 1.5 → 19 kHz
+  across the whole curve, which kept the album's drums dark for the first half of every
+  piece; filtered drums are now a deliberate moment (the `filter` intro, the
+  `filter-sweep` delight) rather than the default
 * **loop level** one smooth 12 dB macro envelope from the energy curve
-* **reverb on loops** drenched and distant → dry and present
-* **bed voices** drone/wash → +kick → +hats → +clap/perc → ghost kicks
+* **room on loops** a little when sparse → dry and present
+* **bed voices** accumulating per the run's kit
 
 The `long` form allocates its bars like this, and every form is scaled proportionally to
 whatever length was chosen:
@@ -395,10 +488,13 @@ intro  pulse  groove-1  build-1  bd-1  groove-2  build-2  bd-2  climax  outro
  16     16      32        32      16     40        32      12     48      26   bars
 ```
 
-Breakdowns cut against the climb so the climax lands. Loops are highpassed at 140 Hz
-and ducked 4 dB on every kick, so borrowed drums sit under the synth kick instead of
-fighting it. Energy is applied **once**, as the macro envelope: applying it in more
-than one place double-counts and makes the build lumpy.
+Breakdowns cut against the climb so the climax lands, and carry a texture loop a few dB
+forward — with the synth drums out, it's where the album's horns and keys get heard as
+themselves. Loops are highpassed at 100 Hz (40 Hz when the run has no synth kick, so the
+album's kick carries the low end) and their **low band** is ducked 8 dB on every synth
+kick while the top moves only 1 dB — ducking the whole bus pumped the album's hats and
+snares four times a bar. Energy is applied **once**, as the macro envelope: applying it
+in more than one place double-counts and makes the build lumpy.
 
 ## The no-same-song rule
 
@@ -453,9 +549,17 @@ and posts it — built to run unattended from cron:
 
 Album choice takes anything in the index with at least `NIGHTLY_MIN_TRACKS` tracks,
 excluding albums whose tracks carry an excluded genre (podcasts, comedy, audiobooks),
-anything matching a line in `excluded.txt`, and anything used within
-`NIGHTLY_COOLDOWN_DAYS`. Every run is recorded in a state database with what was
-posted where, so `history` shows the trail and repeats are avoided.
+albums that **sound like talk**, anything matching a line in `excluded.txt`, and
+anything used within `NIGHTLY_COOLDOWN_DAYS`. Every run is recorded in a state database
+with what was posted where, so `history` shows the trail and repeats are avoided.
+
+Genre tags miss a lot of talk — Bill Cosby's *Revenge* has no genre and Dion McGregor's
+sleep-talking records are "Unclassifiable", and both got distilled (Demucs finds
+"drums" in laughter and applause). Speech has no stable harmony, so Essentia's chord
+detector flips constantly: an album whose mean chord-change rate is ≥ 0.145, or ≥ 0.115
+with dynamic complexity ≥ 7.5, is skipped. On a 1,645-album index that catches 63 of the
+70 tagged comedy/spoken albums, and most of the 14 others it takes are untagged speech.
+Indexes without those two columns skip the check.
 
 **Posting is conditional per platform, and each is independent** — one failing never
 blocks the other, and neither costs you the audio, which is already on disk:
@@ -495,14 +599,16 @@ cores, versus seconds for everything else).
 ```
 
 Options: `--seed`, `--mp3`, `--limit N` (first N tracks), `--length`, `--minutes`,
-`--bars`, `--exposure`, `--bpm`, `--chords`, `--loops-db`, `--texture-db`,
+`--bars`, `--exposure`, `--bpm`, `--variant`, `--intro`, `--ending`, `--groove`,
+`--chords`, `--loops-db`, `--texture-db`,
 `--drone-db`, `--no-texture`, `--bar-sizes 0.25 0.5 1`, `--per-size N`, `--workers N`,
 `--keep-source-loops`, `--force-{download,analyze,stems,loops}`.
 
 Environment: `DISTILLERY_PYTHON`, `DISTILLERY_DATA`, `DISTILLERY_WORKERS`,
 `DISTILLERY_BPM`, `DISTILLERY_LENGTH`, `DISTILLERY_EXPOSURE`, `DISTILLERY_CHORDS`,
 `DISTILLERY_FX`, `DISTILLERY_TEXTURE`, `DISTILLERY_LOOPS_DB`, `DISTILLERY_TEXTURE_DB`,
-`DISTILLERY_DRONE_DB`, `DISTILLERY_INDEX_DB`.
+`DISTILLERY_DRONE_DB`, `DISTILLERY_INDEX_DB`, `DISTILLERY_LUFS`, `DISTILLERY_VARIANT`,
+`DISTILLERY_INTRO`, `DISTILLERY_ENDING`, `DISTILLERY_GROOVE`.
 
 ## Performance
 

@@ -2,11 +2,13 @@
 
 Loop bus treatment, per event:
   reverse (only at low energy) -> tile to the event length -> energy-mapped
-  lowpass -> highpass at 140 Hz so the synth kick keeps the low end -> reverb
-  (wet when distant, dry when present) -> pan -> gain -> one/two-beat fades.
+  lowpass (fully open from energy 0.7) -> highpass (100 Hz, or 40 Hz when no synth
+  kick is playing) -> a short high-passed room send -> pan -> gain -> short fades.
 
-Then the whole loop bus is ducked against every kick onset, which is what makes
-borrowed drums sit under a four-on-the-floor instead of fighting it.
+Then the bus gets the phrase-end fills, its LOW band is ducked against the synth
+kick (the top stays steady), a de-mud bell and an air shelf, transient shaping and
+the macro build envelope. The master is gained to a loudness target into a
+true-peak limiter, and the run's ending shapes the last bar.
 """
 import math
 import threading
@@ -22,16 +24,38 @@ SR = config.SR
 _CACHE_LOCK = threading.Lock()
 
 
-def _loop_audio(path, cache):
+def _loop_audio(path, cache, max_crest_db=None):
     """Read (and cache) a loop wav. Locked because several event workers can want
-    the same loop at once — the arrangement reuses loops heavily."""
+    the same loop at once — the arrangement reuses loops heavily.
+
+    `max_crest_db`: peaks more than this far above the loop's own RMS are brought
+    down by the clean limiter. Demucs drum stems throw the odd transient far above
+    the rest of the loop, and one of those decides how hard the master has to limit.
+    """
+    key = path if max_crest_db is None else (path, max_crest_db)
     with _CACHE_LOCK:
-        hit = cache.get(path)
+        hit = cache.get(key)
     if hit is None:
         hit = audio.read(path)
+        if max_crest_db is not None and hit.shape[0] > 64:
+            ceiling = audio.dbfs(hit) + max_crest_db
+            if np.isfinite(ceiling) and audio.peak_dbfs(hit) > ceiling:
+                # wrap-aware: limit three copies end to end and keep the middle, so
+                # the lookahead sees across the loop point and the seam stays clean
+                n = hit.shape[0]
+                hit = audio.limiter(np.vstack([hit, hit, hit]), ceiling_db=ceiling,
+                                    lookahead_ms=3.0, release_ms=15.0)[n:2 * n]
         with _CACHE_LOCK:
-            cache[path] = hit
+            cache[key] = hit
     return hit
+
+
+# High-pass per drum lane. Lane 0 carries the body; the others become "top loops".
+# Four full-range loops from four different songs each brought a kick body, toms and
+# Demucs bleed to the same 100-500 Hz band: measured, the loop bus in a climax was
+# 67-77% low-mid with the filter fully open. Thinning the supporting layers is how
+# layered breaks are normally built.
+LANE_HPF_HZ = (None, 220.0, 380.0, 550.0)
 
 
 def _render_texture_event(ev, cache):
@@ -83,27 +107,105 @@ def _render_texture_event(ev, cache):
     return x
 
 
-def _render_event(ev, cache):
-    """Turn one LoopEvent into a stereo clip ready to be mixed in."""
+def _render_event(ev, cache, full_range=False):
+    """Turn one LoopEvent into a stereo clip ready to be mixed in.
+
+    `full_range`: no synth kick this run, so the album's own kick carries the low
+    end and the loops keep it.
+    """
     if getattr(ev, "kind", "drum") == "texture":
         return _render_texture_event(ev, cache)
-    clip = _loop_audio(ev.wav, cache)
+    clip = _loop_audio(ev.wav, cache, max_crest_db=config.LOOP_MAX_CREST_DB)
     if ev.reverse:
         clip = clip[::-1].copy()
     n = int(round(ev.bars * config.SEC_PER_BAR * SR))
     x = audio.tile_to(clip, n)
-    if ev.lpf_hz < 17000:
-        # resonant ladder filter (pedalboard) rather than a plain butterworth —
-        # the resonance is most of the character in a filtered-build loop
+    lead = getattr(ev, "role", "") == "lead"
+    lane_hpf = (LANE_HPF_HZ[ev.lane] if 0 <= ev.lane < len(LANE_HPF_HZ) else None)
+    if getattr(ev, "sweep_from_hz", 0.0):
+        # the filter intro: the album's drums open up from a dark lowpass
+        x = fx.sweep(x, ev.sweep_from_hz, ev.lpf_hz, SR, resonance=0.25)
+    elif ev.lpf_hz < 17000:
         x = fx.event_filter(x, ev.lpf_hz, ev.energy, SR)
-    x = audio.hpf(x, 140.0, SR, order=2)
-    if ev.reverb_wet > 0.10:
-        x = fx.ambient_smear(x, SR, mix=ev.reverb_wet)[:n + int(0.6 * SR)]
+    if getattr(ev, "band", "") == "radio":
+        # a distant, transistor-radio version of the loop: the tease before the drop
+        x = audio.lpf(audio.hpf(x, 350.0, SR, order=2), 3200.0, SR, order=2)
+        x = audio.soft_clip(x * 1.6) / 1.6
+    if lane_hpf and not lead:
+        x = audio.hpf(x, lane_hpf, SR, order=2)       # a top loop: no body
+    else:
+        x = audio.hpf(x, 40.0 if (lead or full_range) else config.LOOP_HPF_HZ, SR,
+                      order=2)
+    if ev.reverb_wet > 0.06:
+        x = fx.room_send(x, SR, mix=ev.reverb_wet)[:n + int(0.6 * SR)]
     x = audio.pan(x, ev.pan)
     x = audio.gain_db(x, ev.gain_db)
     # fast in, slower out: the attack is the snap, the release can breathe
     fade_s = ev.fade_beats * config.SEC_PER_BEAT
     return audio.fade(x, in_s=fade_s * 0.3, out_s=fade_s, sr=SR, shape="sqrt")
+
+
+def _apply_fills(plan, loop_bus, sr=SR):
+    """Phrase-end fills that act on the album's drums. (Kick drops and snare rolls
+    are rendered by the bed.)"""
+    beat_n = int(round(config.SEC_PER_BEAT * sr))
+    for k, f in enumerate(getattr(plan, "fills", None) or []):
+        start = int(round((f["bar"] * config.BEATS_PER_BAR + f["beat"]) * beat_n))
+        length = int(round(f["beats"] * beat_n))
+        if f["kind"] == "roll":
+            if f["beats"] >= 2:
+                half = length // 2
+                audio.stutter(loop_bus, start, half, beat_n // 2)
+                audio.stutter(loop_bus, start + half, length - half, beat_n // 4)
+            else:
+                audio.stutter(loop_bus, start, length, beat_n // 4)
+        elif f["kind"] == "reverse":
+            audio.reverse_span(loop_bus, start, length)
+        elif f["kind"] == "gate":
+            pat = ((1, 0, 1, 1), (1, 1, 0, 1), (1, 0, 0, 1), (1, 0, 1, 0))[k % 4]
+            audio.gate_span(loop_bus, start, length, beat_n // 4, pat)
+
+
+def _apply_ending(plan, mix, total_n, loop_bus, sr=SR):
+    """Shape the last moments. Returns the mix trimmed to its final length."""
+    beat_n = int(round(config.SEC_PER_BEAT * sr))
+    bar_n = beat_n * config.BEATS_PER_BAR
+    ending = getattr(plan, "ending", "fade")
+    ring = int(3.0 * sr)
+    if ending == "tape-stop":
+        stop = int(beat_n * (2 if config.TARGET_BPM < 120 else 4))
+        audio.tape_stop(mix, total_n - stop, stop)
+        out = mix[:total_n].copy()
+        return audio.fade(out, in_s=0.0, out_s=0.01, sr=sr)
+    if ending in ("button", "solo", "echo-out"):
+        out = np.zeros((total_n + ring, 2), np.float32)
+        out[:total_n] = audio.fade(mix[:total_n], out_s=0.012, sr=sr)
+        if ending == "echo-out":
+            # the last beat, thrown into a darkening tempo-synced echo
+            grab = audio.fade(mix[total_n - beat_n:total_n], in_s=0.003, out_s=0.01,
+                              sr=sr)
+            d = 0.75 if config.TARGET_BPM >= 120 else 1.0
+            reps = int(min(12, ring // int(d * beat_n)))
+            tail = audio.echo(grab, d * config.SEC_PER_BEAT, repeats=reps,
+                              decay_db=-3.5, lp_start=6000.0, lp_factor=0.85,
+                              pan_amount=0.35, sr=sr, dry=False)
+            audio.mix_at(out, audio.gain_db(tail, 2.0), total_n - beat_n)
+        else:
+            # one final hit on the downbeat: the downbeat of the last bar (the whole
+            # mix for a button, the album's drums alone after a solo), ringing out
+            src = mix if ending == "button" else loop_bus
+            a = max(0, total_n - bar_n)
+            hit = audio.fade(src[a:a + beat_n].copy(), in_s=0.0, out_s=beat_n / sr * 0.6,
+                             sr=sr)
+            wet = audio.reverb(hit, seconds=2.6, damp_hz=5000.0, predelay_ms=10.0,
+                               wet_only=True)
+            audio.mix_at(out, hit, total_n)
+            # the ring-out a few dB under the hit (the wet path runs ~13 dB hot)
+            audio.mix_at(out, audio.gain_db(wet, -4.0 - audio.REVERB_WET_GAIN_DB),
+                         total_n)
+        return audio.fade(out, out_s=0.8, sr=sr)
+    # "fade": the old ending
+    return audio.fade(mix[:total_n].copy(), in_s=0.0, out_s=2.5, sr=sr, shape="sqrt")
 
 
 # Loop-bus level swing from energy 0 to energy 1. 17 dB buried the borrowed drums in
@@ -161,7 +263,8 @@ def render(plan, meta=None, verbose=True, return_stems=False):
     texture_bus = np.zeros((total_n + tail_n, 2), np.float32)
     cache = {}
     done = 0
-    for ev, clip in parallel.imap_ordered(lambda e: _render_event(e, cache),
+    full_range = not kick_times              # no synth kick: keep the album's lows
+    for ev, clip in parallel.imap_ordered(lambda e: _render_event(e, cache, full_range),
                                           plan.loop_events, workers):
         bus = texture_bus if getattr(ev, "kind", "drum") == "texture" else loop_bus
         audio.mix_at(bus, clip, ev.bar * config.SEC_PER_BAR * SR)
@@ -170,12 +273,20 @@ def render(plan, meta=None, verbose=True, return_stems=False):
             print(f"    {done}/{len(plan.loop_events)}", flush=True)
     t_events = time.time() - t0
 
-    # sidechain the borrowed drums against the synth kick
-    loop_bus = audio.duck(loop_bus, kick_times, depth_db=4.0, attack_ms=8.0,
-                          release_ms=config.LOOP_DUCK_RELEASE_MS, sr=SR)
+    _apply_fills(plan, loop_bus)
+    # sidechain the borrowed drums against the synth kick — low band only, so the
+    # album's hats and snares don't pump
+    loop_bus = audio.duck_low(loop_bus, kick_times, split_hz=config.LOOP_DUCK_SPLIT_HZ,
+                              low_db=config.LOOP_DUCK_LOW_DB,
+                              high_db=config.LOOP_DUCK_HIGH_DB,
+                              release_ms=config.LOOP_DUCK_RELEASE_MS, sr=SR)
+    loop_bus = audio.peaking(loop_bus, config.LOOP_DEMUD_HZ, config.LOOP_DEMUD_DB,
+                             q=0.8, sr=SR)
+    loop_bus = audio.high_shelf(loop_bus, config.LOOP_AIR_HZ, config.LOOP_AIR_DB)
     # attack enhancement before the soft clip, and a gentler clip: tanh at 1.15 was
     # rounding off the very transients we want to hear
     loop_bus = audio.transient_shape(loop_bus, amount=config.LOOP_TRANSIENT, sr=SR)
+    loop_bus = fx.parallel_compress(loop_bus, config.LOOP_PARALLEL, SR)
     loop_bus = audio.soft_clip(loop_bus, drive=1.05) * 0.90
     # the build: one smooth energy-derived envelope across the whole loop bus
     loop_bus *= macro_envelope(plan, loop_bus.shape[0])[:, None]
@@ -186,12 +297,15 @@ def render(plan, meta=None, verbose=True, return_stems=False):
                                  release_ms=200.0, sr=SR)
         texture_bus = audio.gain_db(texture_bus, config.TEXTURE_LEVEL_DB)
 
-    # this run's delights (pedalboard), placed at real bars by the arranger
+    # this run's delights (pedalboard), placed at real bars by the arranger. The bed
+    # is passed scaled to its mix level so a mute-drop silences it too.
     fx_log = []
+    bed = audio.gain_db(bed, -3.0)
     if plan.delights and fx.available():
         for d in plan.delights:
             try:
-                fx_log.append(fx.apply_delight(d, loop_bus, atmos, SR))
+                fx_log.append(fx.apply_delight(d, loop_bus, atmos, SR,
+                                               texture_bus=texture_bus, bed_bus=bed))
             except Exception as e:        # noqa: BLE001 - never lose a mix to an fx
                 fx_log.append(f"!! {d.get('name')}: {type(e).__name__}: {e}")
         if verbose:
@@ -202,32 +316,65 @@ def render(plan, meta=None, verbose=True, return_stems=False):
     if verbose:
         print("  mixing master ...", flush=True)
     # each bus's ACTUAL contribution, so what we measure is what is in the mix
-    contrib = {"bed": audio.gain_db(bed, -3.0),
+    contrib = {"bed": bed,
                "atmos": audio.gain_db(atmos, 0.0),
                "loops": audio.gain_db(loop_bus, config.LOOP_LEVEL_DB),
                "texture": texture_bus}
     pre = contrib["bed"] + contrib["atmos"] + contrib["loops"] + contrib["texture"]
-    # tilt the whole mix brighter before limiting
-    pre = audio.high_shelf(pre, config.MASTER_TILT_HIGH_HZ, config.MASTER_TILT_HIGH_DB)
-    pre = audio.low_shelf(pre, config.MASTER_TILT_LOW_HZ, config.MASTER_TILT_LOW_DB)
+    tonal = None
+    if config.MASTER_TONAL_STRENGTH > 0:
+        # adaptive: pull this mix part of the way toward a target balance, measured
+        # on the body of the piece (not the ring-out tail)
+        pre, tonal = audio.tonal_match(pre, config.TONAL_TARGET,
+                                       strength=config.MASTER_TONAL_STRENGTH, sr=SR,
+                                       analyse=pre[:total_n])
+    else:
+        # the old fixed tilt
+        pre = audio.high_shelf(pre, config.MASTER_TILT_HIGH_HZ, config.MASTER_TILT_HIGH_DB)
+        pre = audio.low_shelf(pre, config.MASTER_TILT_LOW_HZ, config.MASTER_TILT_LOW_DB)
+    pre = _apply_ending(plan, pre, total_n,
+                        audio.gain_db(loop_bus, config.LOOP_LEVEL_DB), SR)
 
-    # Limit RELATIVE to the mix's own peak, shaving only the top couple of dB of
-    # transients. A fixed ceiling pinned every section to it and flattened the
-    # build — each section came out peaking at exactly the ceiling, which is the
-    # opposite of what a nine-minute climb needs.
-    ceiling = audio.peak_dbfs(pre) - config.MASTER_SHAVE_DB
-    master = audio.limiter(pre, ceiling_db=ceiling, lookahead_ms=2.5, release_ms=45.0)
-    gr_db = round(audio.peak_dbfs(pre) - audio.peak_dbfs(master), 2)
-    master = master[:total_n]
-    master = audio.fade(master, in_s=0.05, out_s=2.5, sr=SR, shape="sqrt")
-    # the final normalization is a single scalar; stems must carry it too or any
-    # stem-vs-master comparison is off by however much the mix was scaled
-    pre_norm_peak = audio.peak_dbfs(master)
-    master = audio.peak_normalize(master, config.MASTER_PEAK_DBFS)
-    norm_db = config.MASTER_PEAK_DBFS - pre_norm_peak
+    # Loudness, not peak: gain the whole mix to MASTER_LUFS into a true-peak
+    # limiter, but never let the limiter take more than MASTER_MAX_GR_DB off the
+    # peaks — a peaky album lands a little quieter instead of being crushed. The
+    # gain is ONE scalar for the whole piece, so section-to-section dynamics (the
+    # build) are untouched apart from the top few dB of transients. Renders used to
+    # be peak-normalized after a fixed 6.5 dB shave: -13.8 to -17 LUFS depending on
+    # the album, with true peaks up to +0.3 dBTP.
+    ceiling = config.MASTER_TRUE_PEAK
+    # measured on the body of the piece: a button's final hit plus its reverb can be
+    # the single biggest peak, and letting it set the gain dropped a whole render
+    # 5 dB to protect one note (the limiter still catches it)
+    body = pre[:total_n]
+    lufs_pre = audio.lufs(body)
+    tp_pre = audio.true_peak_dbfs(body)
+    max_gain = ceiling + config.MASTER_MAX_GR_DB - tp_pre
+    gain = min(config.MASTER_LUFS - lufs_pre, max_gain)
+    master = audio.limiter(audio.gain_db(pre, gain), ceiling_db=ceiling)
+    # limiting itself costs loudness (~1 dB at 4-5 dB of peak reduction), so measure
+    # what came out and correct once, still inside the GR cap
+    short = config.MASTER_LUFS - audio.lufs(master[:total_n])
+    if short > 0.3 and gain < max_gain - 0.05:
+        gain = min(gain + short, max_gain)
+        master = audio.limiter(audio.gain_db(pre, gain), ceiling_db=ceiling)
+    gr_db = round(max(0.0, tp_pre + gain - audio.true_peak_dbfs(master)), 2)
+    tp = audio.true_peak_dbfs(master)
+    if tp > ceiling:                     # resampler ringing can leave a hair over
+        master = audio.gain_db(master, ceiling - tp)
+        gain += ceiling - tp
+    master = audio.fade(master, in_s=0.005, out_s=0.0, sr=SR)
+    norm_db = gain
 
     info = {
         "limiter_gr_db": gr_db,
+        "lufs": round(audio.lufs(master), 2),
+        "true_peak_dbtp": round(audio.true_peak_dbfs(master), 2),
+        "tonal_eq_db": tonal,
+        "variant": getattr(plan, "variant", None),
+        "intro": getattr(plan, "intro", None),
+        "ending": getattr(plan, "ending", None),
+        "groove": (getattr(plan, "kit", None) or {}).get("groove"),
         "duration_s": round(master.shape[0] / SR, 3),
         "bars": plan.total_bars, "bpm": config.TARGET_BPM,
         "loop_events": len(plan.loop_events),

@@ -1,12 +1,15 @@
 """The bed: a synthesized ambient techno track at the target tempo (--bpm).
 No samples anywhere.
 
-Every voice is generated from oscillators and filtered noise:
+Every voice is generated from oscillators and filtered noise, and the kit is
+designed per run (`kit_design`): groove, kick character, hat pattern, backbeat voice
+and swing all come from the seed.
 
-  kick   sine with an exponential pitch drop (110 -> 42 Hz) plus a HP'd click
+  kick   sine with an exponential pitch drop (per-run start/end/decay) plus a click
   sub    saturated sine an octave or two under the chord root, ducked by the kick
-  hat    band-passed noise, short decay, offbeat 8ths (16ths when energy is up)
+  hat    band-passed noise: offbeat 8ths, 16ths, open hats or a shaker
   clap   four noise bursts 9-13 ms apart through a band-pass, into reverb
+         (or a snare, or a rim, or no backbeat at all)
   perc   brighter noise blip on syncopated 16ths
   pad    three detuned saws per chord note, slow attack, LFO'd lowpass, big reverb
   wash   lowpassed noise breathing under everything
@@ -71,7 +74,7 @@ def progression(key, scale, chords=None):
 # ---------------------------------------------------------------- one-shots
 
 def kick(sr=SR, dur=0.62, f_start=118.0, f_end=42.0, pitch_tau=0.032,
-         amp_tau=None, click=None, drive=1.6):
+         amp_tau=None, click=None, drive=1.6, **_ignored):
     amp_tau = config.KICK_AMP_TAU if amp_tau is None else amp_tau
     click = config.KICK_CLICK if click is None else click
     n = int(dur * sr)
@@ -125,6 +128,126 @@ def rim(sr=SR, dur=0.12, seed=13):
     x = (np.sin(2 * np.pi * 1750 * t) * 0.6 + np.sin(2 * np.pi * 410 * t) * 0.4)
     x = x.astype(np.float32) * audio.exp_decay(n, sr, 0.014)
     return audio.to_stereo(audio.hpf(x, 300.0, sr, order=2) * 0.35)
+
+
+def snare(sr=SR, dur=0.32, seed=19, body_hz=185.0, tone=0.5):
+    """Noise burst with a pitched body: a drum-machine snare rather than a clap."""
+    n = int(dur * sr)
+    t = np.arange(n, dtype=np.float32) / sr
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(0, 1, n).astype(np.float32) * audio.exp_decay(n, sr, 0.06)
+    noise = audio.bpf(noise, 1400.0, 9000.0, sr, order=2)
+    f = body_hz * (1.0 + 0.6 * np.exp(-t / 0.012))
+    body = np.sin(2 * np.pi * np.cumsum(f) / sr).astype(np.float32) \
+        * audio.exp_decay(n, sr, 0.045) * tone
+    x = np.tanh((noise * 0.8 + body) * 1.4)
+    x = audio.reverb(x, wet=0.18, seconds=0.8, damp_hz=6000.0, predelay_ms=6.0,
+                     seed=19)[:n]
+    return audio.to_stereo(audio.fade(x, out_s=0.03, sr=sr) * 0.5)
+
+
+def open_hat(sr=SR, dur=0.28, seed=7, tau=0.11):
+    n = int(dur * sr)
+    rng = np.random.default_rng(seed)
+    x = rng.normal(0, 1, n).astype(np.float32)
+    x = audio.bpf(x, 5000.0, 11500.0, sr, order=4) * audio.exp_decay(n, sr, tau)
+    return audio.to_stereo(audio.fade(x, out_s=0.02, sr=sr) * 0.42)
+
+
+def shaker(sr=SR, dur=0.07, seed=8):
+    n = int(dur * sr)
+    rng = np.random.default_rng(seed)
+    x = rng.normal(0, 1, n).astype(np.float32)
+    env = np.minimum(1.0, np.arange(n) / (0.006 * sr)).astype(np.float32) \
+        * audio.exp_decay(n, sr, 0.018)
+    x = audio.bpf(x, 4200.0, 9500.0, sr, order=2) * env
+    return audio.to_stereo(x * 0.35)
+
+
+# ---------------------------------------------------------------- the kit
+
+# name: (weight, kick positions in beats; None = rolled from BROKEN_KICKS)
+GROOVES = {
+    "four":   (1.0, (0.0, 1.0, 2.0, 3.0)),
+    "broken": (0.45, None),
+    "half":   (0.3, (0.0, 2.5)),
+    "none":   (0.35, ()),      # no synth kick: the album's drums carry the beat
+}
+BROKEN_KICKS = ((0.0, 1.5, 2.5), (0.0, 0.75, 2.0, 2.75), (0.0, 1.75, 2.5),
+                (0.0, 2.0, 2.75, 3.5), (0.0, 1.0, 2.5, 3.25))
+HAT_STYLES = {"eighths": 1.0, "sixteenths": 0.7, "open": 0.7, "shaker": 0.5,
+              "none": 0.3}
+BACKBEATS = {"clap": 1.0, "snare": 0.8, "rim": 0.6, "none": 0.4}
+
+
+def _pick(rng, table):
+    names = sorted(table)
+    w = np.array([float(table[n][0] if isinstance(table[n], tuple) else table[n])
+                  for n in names])
+    return names[int(rng.choice(len(names), p=w / w.sum()))]
+
+
+# "none" (no synth kick) needs an album whose drums have a bottom of their own: On
+# The Corner's loops put 1% of their power at 40-160 Hz (others 21-77%), and with no
+# synth kick its 63 Hz octave came out 14 dB under the reference balance.
+NONE_GROOVE_MIN_LOW_SHARE = 0.15
+
+
+def kit_design(rng, groove=None, album_low_share=None):
+    """Roll this run's synth kit and groove.
+
+    The bed used to be the same machine on every run — one kick (118->42 Hz), offbeat
+    hats, claps on 2 and 4, four on the floor — so every piece sounded like the same
+    techno track with different drums underneath it. Now the groove (including no
+    synth kick at all, leaving the album's drums to carry the beat), the kick's
+    character, the hat pattern, the backbeat voice and the swing all vary by seed.
+    """
+    groove = groove or config.FORCE_GROOVE
+    forced = groove in GROOVES
+    if not forced:
+        groove = _pick(rng, GROOVES)
+    else:
+        _pick(rng, GROOVES)                       # keep the stream aligned
+    if (groove == "none" and not forced and album_low_share is not None
+            and album_low_share < NONE_GROOVE_MIN_LOW_SHARE):
+        groove = "half"                           # light-bottomed drums need a kick
+    pattern = GROOVES[groove][1]
+    if pattern is None:
+        pattern = BROKEN_KICKS[int(rng.integers(0, len(BROKEN_KICKS)))]
+    boomy = groove in ("four", "half") and rng.random() < 0.3
+    hats = _pick(rng, HAT_STYLES)
+    backbeat = _pick(rng, BACKBEATS)
+    return {
+        "groove": groove,
+        "kick_beats": [float(b) for b in pattern],
+        "kick": {
+            "f_start": round(float(rng.uniform(95.0, 160.0)), 1),
+            "f_end": round(float(rng.uniform(38.0, 56.0)), 1),
+            "pitch_tau": round(float(rng.uniform(0.02, 0.05)), 4),
+            "amp_tau": round(float(rng.uniform(0.2, 0.3) if boomy
+                                   else rng.uniform(0.08, 0.16)), 3),
+            "click": round(float(rng.uniform(0.25, 0.6)), 3),
+            "drive": round(float(rng.uniform(1.2, 2.4)), 3),
+        },
+        "hats": hats,
+        "backbeat": backbeat,
+        "backbeat_beats": [2.0] if groove == "half" else [1.0, 3.0],
+        "swing": float(rng.choice([0.0, 0.0, 0.06, 0.12, 0.18])),
+        "perc": bool(rng.random() < 0.75),
+        # the album's drums lead: the synth bed sits a little under them, by an
+        # amount that varies, so some runs are kit-forward and some album-forward
+        "bed_db": round(float(rng.uniform(-3.5, 0.0)), 2),
+    }
+
+
+def _fill_spans(plan, kinds):
+    """(t0, t1) seconds for this plan's fills of the given kinds."""
+    out = []
+    for f in getattr(plan, "fills", None) or []:
+        if f["kind"] in kinds:
+            t0 = (f["bar"] * config.BEATS_PER_BAR + f["beat"]) * config.SEC_PER_BEAT
+            out.append((t0, t0 + f["beats"] * config.SEC_PER_BEAT))
+    return out
 
 
 def sub_note(hz, dur, sr=SR, drive=1.25, lpf_hz=220.0, harm2=0.18, attack=0.012,
@@ -277,20 +400,32 @@ def impact(sr=SR, dur=2.8, seed=31):
 
 # ---------------------------------------------------------------- the bed
 
-def _kick_times(plan, rng):
-    """Four-on-the-floor with occasional 16th ghost notes at higher energy."""
+def _kick_times(plan, rng, kit=None):
+    """The run's kick pattern, with occasional ghost notes at higher energy, minus
+    any kick-drop fills."""
+    beats = (kit or {}).get("kick_beats", [0.0, 1.0, 2.0, 3.0])
+    four = (kit or {}).get("groove", "four") == "four"
+    drops = _fill_spans(plan, ("kick-drop",))
     times, gains = [], []
     for b in plan.bars:
-        if not b.kick:
+        if not b.kick or not beats:
             continue
         t0 = b.index * config.SEC_PER_BAR
-        for beat in range(config.BEATS_PER_BAR):
-            times.append(t0 + beat * config.SEC_PER_BEAT)
-            gains.append(1.0)
-        if b.energy > 0.55 and rng.random() < 0.18:      # ghost kick before a downbeat
-            times.append(t0 + 3.5 * config.SEC_PER_BEAT)
-            gains.append(0.55)
-    return times, gains
+        hits = [(t0 + beat * config.SEC_PER_BEAT, 1.0) for beat in beats]
+        if four and b.energy > 0.55 and rng.random() < 0.18:
+            hits.append((t0 + 3.5 * config.SEC_PER_BEAT, 0.55))   # ghost before a downbeat
+        for t, g in hits:
+            if any(a - 1e-6 <= t < z - 1e-6 for a, z in drops):
+                continue
+            times.append(t)
+            gains.append(g)
+    order = np.argsort(times, kind="stable")
+    return [times[i] for i in order], [gains[i] for i in order]
+
+
+def _swung(beat16, swing):
+    """Offset (in beats) of a 16th-note slot under swing: odd 16ths are late."""
+    return beat16 * 0.25 + (swing * 0.25 if beat16 % 2 else 0.0)
 
 
 def render_bed(plan, key, scale, rng, sr=SR, chords=None, bass=None):
@@ -385,10 +520,14 @@ def render_bed(plan, key, scale, rng, sr=SR, chords=None, bass=None):
     # loops) is what makes the nine minutes read as one long build. The kick also
     # swaps to a muffled variant while energy is low, so it arrives from under a
     # blanket and opens up later.
-    k = kick(sr)
+    kit = getattr(plan, "kit", None) or {
+        "groove": "four", "kick_beats": [0.0, 1.0, 2.0, 3.0], "kick": {},
+        "hats": "eighths", "backbeat": "clap", "backbeat_beats": [1.0, 3.0],
+        "swing": 0.0, "perc": True, "bed_db": 0.0}
+    k = kick(sr, **kit["kick"])
     k_muffled = audio.lpf(k, 320.0, sr, order=4) * 1.15
     energy_at = {b.index: b.energy for b in plan.bars}
-    ktimes, kgains = _kick_times(plan, rng)
+    ktimes, kgains = _kick_times(plan, rng, kit)
     for t, g in zip(ktimes, kgains):
         e = energy_at.get(int(t // config.SEC_PER_BAR), 0.5)
         audio.mix_at(bus["kick"], k_muffled if e < 0.30 else k,
@@ -397,31 +536,65 @@ def render_bed(plan, key, scale, rng, sr=SR, chords=None, bass=None):
     hats = [hat(sr, seed=s, tau=tau, lo=lo, hi=hi)
             for s, tau, lo, hi in ((3, 0.022, 6500, 12500), (4, 0.035, 5200, 10500),
                                    (6, 0.014, 8000, 14000))]
-    cl, pc, rm = clap(sr), perc(sr), rim(sr)
+    oh, sh = open_hat(sr), shaker(sr)
+    backbeat = {"clap": clap(sr), "snare": snare(sr), "rim": rim(sr)}.get(kit["backbeat"])
+    pc, rm = perc(sr), rim(sr)
+    swing, style = kit["swing"], kit["hats"]
+    spb = config.SEC_PER_BEAT
+
+    def at16(t0, i16):
+        return (t0 + _swung(i16, swing) * spb) * sr
+
     for b in plan.bars:
         t0 = b.index * config.SEC_PER_BAR
-        if b.hats:
-            # offbeat 8ths always; 16ths creep in as energy rises
-            for beat in range(config.BEATS_PER_BAR):
-                audio.mix_at(bus["hats"], hats[rng.integers(0, 2)],
-                             (t0 + (beat + 0.5) * config.SEC_PER_BEAT) * sr,
-                             gain=0.35 + 0.65 * b.energy)
-                if b.energy > 0.5 and rng.random() < 0.35 * b.energy:
-                    audio.mix_at(bus["hats"], hats[2],
-                                 (t0 + (beat + 0.25) * config.SEC_PER_BEAT) * sr,
-                                 gain=0.2 + 0.3 * b.energy)
-        if b.clap:
-            for beat in (1, 3):
-                audio.mix_at(bus["clap"], cl, (t0 + beat * config.SEC_PER_BEAT) * sr,
+        if b.hats and style != "none":
+            for i16 in range(4 * config.BEATS_PER_BAR):
+                pos = i16 % 4                         # 0 on the beat, 2 the offbeat
+                if style == "eighths":
+                    # offbeat 8ths always; 16ths creep in as energy rises
+                    if pos == 2:
+                        audio.mix_at(bus["hats"], hats[rng.integers(0, 2)], at16(t0, i16),
+                                     gain=0.35 + 0.65 * b.energy)
+                    elif pos == 1 and b.energy > 0.5 and rng.random() < 0.35 * b.energy:
+                        audio.mix_at(bus["hats"], hats[2], at16(t0, i16),
+                                     gain=0.2 + 0.3 * b.energy)
+                elif style == "sixteenths":
+                    accent = 1.0 if pos == 2 else (0.55 if pos == 0 else 0.38)
+                    if pos != 0 or b.energy > 0.45:
+                        audio.mix_at(bus["hats"], hats[2 if pos != 2 else 0],
+                                     at16(t0, i16),
+                                     gain=accent * (0.3 + 0.6 * b.energy))
+                elif style == "open":
+                    if pos == 2:
+                        audio.mix_at(bus["hats"], oh, at16(t0, i16),
+                                     gain=0.3 + 0.55 * b.energy)
+                    elif pos in (1, 3) and b.energy > 0.6 and rng.random() < 0.5:
+                        audio.mix_at(bus["hats"], hats[2], at16(t0, i16),
+                                     gain=0.18 + 0.25 * b.energy)
+                elif style == "shaker":
+                    audio.mix_at(bus["hats"], sh, at16(t0, i16),
+                                 gain=(0.9 if pos == 2 else 0.5) * (0.35 + 0.6 * b.energy))
+        if b.clap and backbeat is not None:
+            for beat in kit["backbeat_beats"]:
+                audio.mix_at(bus["clap"], backbeat, (t0 + beat * spb) * sr,
                              gain=0.4 + 0.6 * b.energy)
-        if b.perc:
+        if b.perc and kit["perc"]:
             for slot in (0.75, 2.25, 3.5):
                 if rng.random() < 0.35 + 0.4 * b.energy:
-                    audio.mix_at(bus["perc"], pc, (t0 + slot * config.SEC_PER_BEAT) * sr,
+                    audio.mix_at(bus["perc"], pc, at16(t0, int(slot * 4)),
                                  gain=0.3 + 0.55 * b.energy)
             if rng.random() < 0.25 * b.energy:
-                audio.mix_at(bus["perc"], rm, (t0 + 2.75 * config.SEC_PER_BEAT) * sr,
+                audio.mix_at(bus["perc"], rm, at16(t0, 11),
                              gain=0.25 + 0.45 * b.energy)
+
+    # snare-roll fills: the backbeat voice in 16ths, rising, into the next section
+    if backbeat is not None:
+        for a, z in _fill_spans(plan, ("snare-roll",)):
+            steps = int(round((z - a) / (spb / 4)))
+            for i in range(steps):
+                frac = (i + 1) / max(1, steps)
+                audio.mix_at(bus["clap"], backbeat, (a + i * spb / 4) * sr,
+                             gain=0.25 + 0.75 * frac ** 1.5)
 
     # --- wash across the whole piece, energy-shaped per bar
     #
@@ -451,6 +624,11 @@ def render_bed(plan, key, scale, rng, sr=SR, chords=None, bass=None):
     # --- bus levels: kick and sub own the low end, pad/wash sit back
     levels = dict(config.BED_LEVELS)
     levels.update({"pad": config.DRONE_LEVEL_DB, "wash": -20.0})
+    if not ktimes:
+        # no synth kick: the sub is the only thing synthesized below 120 Hz, and
+        # albums with light-bottomed drums (On The Corner) otherwise come out with
+        # almost nothing there (the 63 Hz octave measured 13 dB under the target)
+        levels["sub"] += 4.0
     # High-passed ABOVE the sub's fundamental range: the drone, the sub and the kick
     # were all inside one octave, which is textbook low-end mud. The drone keeps its
     # harmonics as low-mid warmth and stops competing for the bottom.
@@ -469,4 +647,4 @@ def render_bed(plan, key, scale, rng, sr=SR, chords=None, bass=None):
     mix = np.zeros((n + tail, 2), np.float32)
     for name in ("kick", "sub", "hats", "clap", "perc", "fx"):
         mix += audio.gain_db(bus[name], levels[name])
-    return mix, ktimes, atmos
+    return audio.gain_db(mix, kit.get("bed_db", 0.0)), ktimes, atmos

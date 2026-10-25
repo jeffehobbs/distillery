@@ -83,6 +83,14 @@ def set_tempo(bpm):
 LOOP_BAR_SIZES = (0.5, 1.0, 2.0)   # half-bar (2 beats), bar, two bars
 LOOPS_PER_SIZE = 6                 # top-N per track per size  -> up to 18/track
 XFADE_MS = 25.0                    # user-verified seamless wrap (see memory)
+# Bumped whenever the cutter's output changes for the same source, so cached pools
+# are recut instead of silently reused. 2 = soxr retiming + wrap at the target tempo;
+# 3 = written as float (24-bit files clipped every loop with a crest over 18 dB).
+LOOP_CUT_VERSION = 3
+# Peaky loops are tamed with the clean limiter at render time, to this far above
+# their own RMS — instead of being hard-clipped by the file format, which is what
+# used to happen to them.
+LOOP_MAX_CREST_DB = float(os.environ.get("DISTILLERY_LOOP_CREST", 22.0))
 
 # Mix. DRUMS COME FIRST: the borrowed drum loops are the point of the whole thing,
 # so they lead the mix. They were measured at -19.7 dB under the master and never
@@ -94,13 +102,43 @@ XFADE_MS = 25.0                    # user-verified seamless wrap (see memory)
 # bed and 8-10 dB ahead of the texture layer.
 LOOP_LEVEL_DB = float(os.environ.get("DISTILLERY_LOOPS_DB", 9.0))
 LOOP_TARGET_DBFS = -18.0   # each loop normalized here before arrangement gain
-# The loop lowpass floor. 700 Hz meant the borrowed drums only got bright at the very
-# top of the energy curve — at mid energy they sat at ~3.5 kHz.
-LOOP_LPF_MIN_HZ = 1500.0
+# The loop lowpass floor, and the energy at which the filter is fully open. At
+# 1500 Hz opening only at energy 1.0, the album's drums were filtered dark for the
+# whole first half of every piece (loop-bus centroid 290-370 Hz in the opening
+# sections of a Fela render) — the measured core of "the drums sound muddy".
+LOOP_LPF_MIN_HZ = 4000.0
 LOOP_LPF_MAX_HZ = 19000.0
-LOOP_TRANSIENT = 0.6       # attack enhancement on the loop bus
+LOOP_LPF_OPEN_ENERGY = 0.7
+LOOP_RESONANCE_MAX = 0.18  # was 0.45: a resonant peak on drums reads as honk
+LOOP_REVERB_MAX = 0.18     # room send at energy 0; HPF'd so it adds space, not mud
+LOOP_HPF_HZ = 100.0        # was 140; the low band is now ducked, not removed
+# Attack enhancement on the loop bus. It was 0.6 when the loops were hard-clipped at
+# write time and their transients needed help; with their real peaks back it only
+# needs to be light.
+LOOP_TRANSIENT = float(os.environ.get("DISTILLERY_LOOP_TRANSIENT", 0.3))
+# Parallel ("New York") compression on the loop bus: a heavily compressed copy blended
+# under the dry bus raises the body of the hits without touching their attacks, which
+# is what lets the master get loud without the limiter flattening the drums.
+LOOP_PARALLEL = float(os.environ.get("DISTILLERY_LOOP_PARALLEL", 0.4))
 LOOP_DUCK_RELEASE_MS = 90.0   # was 170: slow recovery reads as pumping, not groove
+# Only the loop bus's LOW band ducks hard on the synth kick. Ducking the whole bus
+# 4 dB pumped the album's hats and snares four times a bar.
+LOOP_DUCK_SPLIT_HZ = 180.0
+LOOP_DUCK_LOW_DB = 8.0
+LOOP_DUCK_HIGH_DB = 1.0
+# Loop-bus tone: Demucs drum stems carry low-mid bleed (toms, room, the bass's
+# attack), and that 200-500 Hz band is where "muddy" lives.
+LOOP_DEMUD_HZ = 320.0
+LOOP_DEMUD_DB = -3.0
+LOOP_AIR_HZ = 6000.0
+LOOP_AIR_DB = 0.0        # the adaptive master EQ owns the top end now
 MASTER_PEAK_DBFS = -1.0
+# Master loudness. Renders used to be peak-normalized after a fixed 6.5 dB shave,
+# landing anywhere from -13.8 to -17 LUFS with true peaks up to +0.3 dBTP — quiet
+# next to everything else in a feed, and inconsistent from week to week.
+MASTER_LUFS = float(os.environ.get("DISTILLERY_LUFS", -14.0))
+MASTER_TRUE_PEAK = -1.0
+MASTER_MAX_GR_DB = 6.0     # the limiter never shaves more; the master is quieter instead
 MAX_LAYERS = 4
 # The no-two-loops-from-one-song rule caps concurrency at the number of songs, so a
 # 2-track album could never stack more than 2 layers and the 0->4 build was
@@ -125,18 +163,23 @@ KICK_HPF_HZ = 30.0        # below this is headroom-eating rumble, not audible we
 KICK_AMP_TAU = 0.12       # was 0.18 — lengthened once for headroom, at the cost of snap
 KICK_CLICK = 0.45         # was 0.32 — the click IS the attack
 
-# --- master tilt. Cheapest global correction for the low-heavy balance.
+# --- master tonal balance. The source albums run from murky to glassy, and every
+# render measured the same lopsided way: a big hump at 250 Hz (up to +17 dB over the
+# 1 kHz octave), an empty 1-2 kHz where a snare's crack lives, and hats/cymbals at or
+# above the midrange — "muddy" low-mids under fizzy highs. A fixed tilt can't fix
+# both a Fela and an On The Corner, so the master EQ is fitted per render: four bands
+# moved MASTER_TONAL_STRENGTH of the way toward this octave balance (dB relative to
+# the 1 kHz octave). MEASURED, not guessed: the median of 24 dance tracks from the
+# collection (Four Tet, Aphex Twin, LCD Soundsystem, Caribou, Moby, The Orb,
+# Underworld, Daft Punk, Plastikman, The Chemical Brothers; 110-140 BPM).
+TONAL_TARGET = {63: 8.5, 125: 7.5, 250: 3.5, 500: 0.5, 1000: 0.0, 2000: -2.5,
+                4000: -4.0, 8000: -4.5, 16000: -11.5}
+MASTER_TONAL_STRENGTH = float(os.environ.get("DISTILLERY_TONAL", 0.6))
+# the old fixed tilt, used when DISTILLERY_TONAL=0
 MASTER_TILT_HIGH_HZ = 4000.0
 MASTER_TILT_HIGH_DB = 3.0
 MASTER_TILT_LOW_HZ = 150.0
 MASTER_TILT_LOW_DB = -2.0
-# How much transient peak the master limiter shaves, relative to the mix's own peak.
-# A snappier kick has a higher crest, so the mix got quieter; swept 3.5/5/6.5 dB and
-# 5.0 bought 1.2 dB of level for 0.55 dB of build arc; after ducking the sub and
-# high-passing the drone the mix lost sustained low energy (which is what carries RMS),
-# so 6.5 recovers another 1.4 dB. Raising the kick instead was measured and rejected:
-# it cost 5 points of low-share and 90 Hz of centroid for 0.4 dB.
-MASTER_SHAVE_DB = 6.5
 
 # Demucs
 DEMUCS_MODEL = "htdemucs"
@@ -226,8 +269,12 @@ TEXTURE_MODE_STRENGTH = 0.5         # above this, the key is definite enough to 
 # its ceiling and adding a little shelf gives it sheen; at -22 dB, highs read as air
 # rather than presence, so this does not undo the level work.
 TEXTURE_TOP_HZ = 5000.0
+TEXTURE_LPF_MIN_HZ = 1800.0   # was 700: below ~2 kHz the texture was pure low-mid
 TEXTURE_AIR_DB = 2.5
 TEXTURE_AIR_HZ = 4000.0
+# Breakdowns (synth drums out) carry a texture a few dB forward, so the album's own
+# horns and keys get one moment to be heard as themselves.
+TEXTURE_FEATURE_DB = 5.0
 # Dub-style trailing delay on some texture events: the event's last beat is thrown
 # into a long, progressively-darkening, ping-ponged echo that rings on past the end
 # of the event. Tails DO spill over the following texture, which is the point — and
@@ -273,6 +320,13 @@ BASS_PATTERNS = {
 # Effects (pedalboard). Number of per-run "delights" rolled by the arranger.
 FX_ENABLED = os.environ.get("DISTILLERY_FX", "1") not in ("0", "no", "false")
 DELIGHTS_PER_RUN = (2, 3)
+
+# Shape overrides for auditioning (else rolled from the seed): see arrange.VARIANTS,
+# arrange.INTRO_STYLES, arrange.ENDINGS and techno.GROOVES.
+FORCE_VARIANT = os.environ.get("DISTILLERY_VARIANT") or None
+FORCE_INTRO = os.environ.get("DISTILLERY_INTRO") or None
+FORCE_ENDING = os.environ.get("DISTILLERY_ENDING") or None
+FORCE_GROOVE = os.environ.get("DISTILLERY_GROOVE") or None
 
 # Local music library over SMB. Credentials come from secrets.txt (mode 600) or
 # the environment — never hardcoded in the source.

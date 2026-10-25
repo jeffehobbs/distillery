@@ -258,6 +258,33 @@ def count_distinct_ideas(pool, max_k=None, elbow=0.12, seed=1):
     return cap
 
 
+def low_share(clip, sr=config.SR):
+    """Fraction of a clip's power between 40 and 160 Hz — how much bottom it has."""
+    from scipy import signal
+    m = audio.mono(clip)
+    if m.size < 512:
+        return 0.0
+    f, p = signal.welch(m, sr, nperseg=min(4096, m.size))
+    tot = float(p.sum())
+    return float(p[(f >= 40) & (f < 160)].sum() / tot) if tot > 0 else 0.0
+
+
+def pool_low_share(pool, sample=40):
+    """Median low-end share of a drum pool (None if it can't be measured).
+
+    Read from each loop's `low_share` when the cutter recorded it; pools cut before
+    that are measured from their wavs.
+    """
+    vals = [l["low_share"] for l in pool if l.get("low_share") is not None]
+    if not vals:
+        for l in pool[:sample]:
+            try:
+                vals.append(low_share(audio.read(l["wav"])))
+            except Exception:              # noqa: BLE001 - fake/missing files
+                continue
+    return float(np.median(vals)) if vals else None
+
+
 def choose_target_bpm(track_bpms, candidates=None):
     """Pick the target tempo that needs the least resampling for this album.
 
@@ -318,8 +345,20 @@ def choose_rate(loop_bpm, target_bpm=None):
     return min(options, key=lambda o: abs(math.log(o[0])))
 
 
-def retime(clip, beats, loop_bpm, target_bpm=None, sr=config.SR):
-    """Resample a loop to the target tempo and snap it to an exact beat length."""
+def retime(clip, beats, loop_bpm, target_bpm=None, sr=config.SR, n_loop=None,
+           xfade_ms=config.XFADE_MS):
+    """Resample a loop to the target tempo and snap it to an exact beat length.
+
+    One band-limited resample straight to the exact target length (it used to be a
+    linear-interpolation speed change followed by a second one to snap the length).
+
+    Pass `n_loop` when `clip` carries post-roll past the loop end: the whole thing is
+    resampled by the same ratio and the wrap crossfade is made AFTER, at the target
+    tempo, from the loop's true continuation. The old path wrapped at the source
+    tempo and then "refreshed the seam" by crossfading the retimed loop's head with
+    itself — an equal-power fade of a signal against a copy of itself, which is a
+    +3 dB bump (mean +2.5 dB) over the first 25 ms of every repeat.
+    """
     target_bpm = config.TARGET_BPM if target_bpm is None else float(target_bpm)
     rate, mult = choose_rate(loop_bpm, target_bpm)
     out_beats = beats * mult
@@ -327,9 +366,14 @@ def retime(clip, beats, loop_bpm, target_bpm=None, sr=config.SR):
         rate, mult = target_bpm / loop_bpm, 1.0        # fall back to straight time
         out_beats = beats
     out_beats = int(round(out_beats))
-    stretched = audio.speed(clip, rate)
     n_target = int(round(out_beats * (60.0 / target_bpm) * sr))
-    return audio.fit_length(stretched, n_target), out_beats, rate
+    clip = audio.to_stereo(clip)
+    if n_loop and clip.shape[0] > n_loop:
+        scale = n_target / float(n_loop)
+        whole = audio.resample_len(clip, int(round(clip.shape[0] * scale)))
+        n_x = int(round(xfade_ms * sr / 1000.0))
+        return audio.xfade_wrap(whole, n_target, n_x), out_beats, rate
+    return audio.fit_length(clip, n_target), out_beats, rate
 
 
 # ---------------------------------------------------------------- extraction
@@ -391,7 +435,8 @@ def extract_track_loops(track, slug, bar_sizes=config.LOOP_BAR_SIZES,
             n_loop = int(round(dur * config.SR))
             n_x = int(round(xfade_ms * config.SR / 1000.0))
             i0 = int(round(c["t0"] * config.SR))
-            raw = stem_audio[i0:i0 + n_loop + n_x + 64]
+            # post-roll generous enough to still cover the wrap after a 0.7x resample
+            raw = stem_audio[i0:i0 + n_loop + 2 * n_x + 256]
             if raw.shape[0] < n_loop // 2:
                 continue
             clip = audio.xfade_wrap(raw, n_loop, n_x)
@@ -400,10 +445,13 @@ def extract_track_loops(track, slug, bar_sizes=config.LOOP_BAR_SIZES,
             cmean = float(np.mean(cseg)) if cseg.size else 0.0
             tex, density = _texture(clip, cmean)
 
-            retimed, out_beats, rate = retime(clip, c["beats"], loop_bpm)
-            # re-wrap after resampling: fit_length nudges the tail, so refresh the seam
-            retimed = audio.xfade_wrap(
-                np.vstack([retimed, retimed[:n_x + 8]]), retimed.shape[0], n_x)
+            # retime loop + post-roll together and wrap at the target tempo
+            # (a window at the very end of the file has no post-roll: use the
+            # source-tempo wrap for that one)
+            has_post = raw.shape[0] >= n_loop + n_x
+            retimed, out_beats, rate = retime(raw if has_post else clip, c["beats"],
+                                              loop_bpm, n_loop=n_loop if has_post else None,
+                                              xfade_ms=xfade_ms)
             lvl = audio.dbfs(retimed)
             if not np.isfinite(lvl) or lvl < -50:
                 continue                  # empty/near-silent stem window
@@ -412,14 +460,20 @@ def extract_track_loops(track, slug, bar_sizes=config.LOOP_BAR_SIZES,
             name = (f"{track['track_no']:02d}_{tag}{bars:g}bar_{out_beats}b_"
                     f"{tex}_{c['t0']:06.1f}s_l{c['score']:.3f}")
             wav = out_dir / f"{name}.wav"
-            audio.write(wav, audio.normalize_rms(retimed, config.LOOP_TARGET_DBFS))
+            # FLOAT, not 24-bit: a loop normalized to -18 dBFS RMS has its peaks above
+            # full scale whenever its crest exceeds 18 dB, and an integer wav clamps
+            # them. It did — 142 of 144 On The Corner loops were written with their
+            # loudest hits hard-clipped (77,052 samples at full scale).
+            audio.write(wav, audio.normalize_rms(retimed, config.LOOP_TARGET_DBFS),
+                        subtype="FLOAT")
             if keep_source_loops:
-                audio.write(src_dir / f"{name}_src.wav", clip)
+                audio.write(src_dir / f"{name}_src.wav", clip, subtype="FLOAT")
 
             lkey, lscale, lstrength = (detect_key(retimed) if detect_keys
                                        else (None, None, 0.0))
             made.append({
                 "id": f"{slug}:{name}", "track_no": track["track_no"],
+                "cut": config.LOOP_CUT_VERSION,
                 "kind": kind, "stem": stem,
                 "loop_key": lkey, "loop_scale": lscale,
                 "loop_key_strength": round(lstrength, 4),
@@ -438,6 +492,7 @@ def extract_track_loops(track, slug, bar_sizes=config.LOOP_BAR_SIZES,
                 # LOOP_TARGET_DBFS -- i.e. how loud the drums were in the source
                 "rms": round(c["m"]["rms"], 6), "dbfs_raw": round(lvl, 2),
                 "centroid_hz": round(cmean, 1), "onset_density": round(density, 2),
+                "low_share": round(low_share(retimed), 4),
                 "texture": tex, "key": track.get("key"), "camelot": track.get("camelot"),
             })
     made.sort(key=lambda d: -d["loopability"])
@@ -508,7 +563,8 @@ def extract_album_texture(tracks, slug, force=False, bar_sizes=None, per_size=No
         try:
             cached = [l for l in json.loads(index.read_text())
                       if Path(l["wav"]).exists()
-                      and l.get("src_fp") == fps.get(l["track_no"])]
+                      and l.get("src_fp") == fps.get(l["track_no"])
+                      and l.get("cut", 1) >= config.LOOP_CUT_VERSION]
         except (json.JSONDecodeError, KeyError, TypeError):
             cached = []
     done = {l["track_no"] for l in cached}
@@ -547,8 +603,16 @@ def extract_album_loops(tracks, slug, force=False, **kw):
     fps = {t["track_no"]: config.fingerprint(t["path"]) for t in tracks}
     stale = {l["track_no"] for l in cached
              if l["track_no"] in fps and l.get("src_fp") != fps[l["track_no"]]}
+    # ...and by the current cutter: pools cut before the resampler/wrap fix are dull
+    # (linear-interpolation retiming) and carry a +3 dB bump at every repeat
+    old = {l["track_no"] for l in cached
+           if l["track_no"] in fps and l.get("cut", 1) < config.LOOP_CUT_VERSION}
     if stale:
         print(f"  source audio changed for {len(stale)} track(s) — recutting their loops")
+    if old - stale:
+        print(f"  {len(old - stale)} track(s) were cut by an older loop cutter — recutting")
+    stale |= old
+    if stale:
         cached = [l for l in cached if l["track_no"] not in stale]
     have = {l["track_no"] for l in cached}
     todo = [t for t in tracks if t["track_no"] not in have]

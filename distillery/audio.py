@@ -139,6 +139,37 @@ def resample_to(a, sr_in, sr_out):
     return out.astype(np.float32)
 
 
+def resample_len(a, n_out):
+    """Resample a clip to exactly `n_out` samples, band-limited, in ONE pass.
+
+    soxr (VHQ) rather than linear interpolation. Linear interpolation is a
+    sinc^2 lowpass with no anti-aliasing: measured on the retime path (which also
+    ran it twice) it took -2.6 dB off 8-12 kHz, -5.1 dB off 12-16 kHz and -7.6 dB
+    off 16-20 kHz — exactly where cymbals and hats live, which is a large part of
+    why the borrowed drums sounded muddy. soxr is flat to ~20 kHz.
+    """
+    a = np.asarray(a, dtype=np.float32)
+    n_out = int(n_out)
+    if a.shape[0] == n_out:
+        return a
+    if a.shape[0] < 2:
+        return np.zeros((n_out,) + a.shape[1:], np.float32)
+    try:
+        import soxr
+        y = soxr.resample(np.ascontiguousarray(a), float(a.shape[0]), float(n_out),
+                          quality="VHQ")
+    except ImportError:                    # pragma: no cover - soxr ships with the venv
+        src = np.linspace(0.0, a.shape[0] - 1.0, n_out, dtype=np.float64)
+        cols = [np.interp(src, np.arange(a.shape[0]), c)
+                for c in (a.T if a.ndim > 1 else [a])]
+        y = np.stack(cols, axis=1) if a.ndim > 1 else cols[0]
+    y = np.asarray(y, dtype=np.float32)
+    if y.shape[0] < n_out:                 # soxr rounds; pad/trim the odd sample
+        pad = np.zeros((n_out - y.shape[0],) + y.shape[1:], np.float32)
+        y = np.concatenate([y, pad], axis=0)
+    return y[:n_out]
+
+
 def speed(a, rate):
     """Change playback speed by `rate` (2.0 = twice as fast / half as long).
 
@@ -149,12 +180,7 @@ def speed(a, rate):
     a = np.asarray(a, dtype=np.float32)
     if abs(rate - 1.0) < 1e-9 or a.shape[0] < 2:
         return a
-    n_out = max(2, int(round(a.shape[0] / rate)))
-    src = np.linspace(0.0, a.shape[0] - 1.0, n_out, dtype=np.float64)
-    if a.ndim == 1:
-        return np.interp(src, np.arange(a.shape[0]), a).astype(np.float32)
-    cols = [np.interp(src, np.arange(a.shape[0]), a[:, c]) for c in range(a.shape[1])]
-    return np.stack(cols, axis=1).astype(np.float32)
+    return resample_len(a, max(2, int(round(a.shape[0] / rate))))
 
 
 def fit_length(a, n):
@@ -162,7 +188,7 @@ def fit_length(a, n):
     a = np.asarray(a, dtype=np.float32)
     if a.shape[0] == n:
         return a
-    return speed(a, a.shape[0] / float(n))[:n] if a.shape[0] > 1 else np.zeros((n, 2), np.float32)
+    return resample_len(a, n) if a.shape[0] > 1 else np.zeros((n, 2), np.float32)
 
 
 def tile_to(a, n):
@@ -338,6 +364,112 @@ def low_shelf(a, cutoff, gain_db, sr=SR, order=2):
     return (a + g * lpf(a, cutoff, sr, order=order)).astype(np.float32)
 
 
+def peaking(a, hz, gain_db, q=0.8, sr=SR):
+    """RBJ peaking EQ — one bell, for carving a band rather than tilting."""
+    a = to_stereo(a)
+    if abs(gain_db) < 0.01:
+        return a
+    A = 10 ** (gain_db / 40.0)
+    w = 2 * math.pi * hz / sr
+    alpha = math.sin(w) / (2 * q)
+    b = np.array([1 + alpha * A, -2 * math.cos(w), 1 - alpha * A])
+    den = np.array([1 + alpha / A, -2 * math.cos(w), 1 - alpha / A])
+    sos = np.concatenate([b / den[0], den / den[0]])[None, :]
+    return signal.sosfilt(sos, a, axis=0).astype(np.float32)
+
+
+def _rbj(kind, hz, gain_db, q=0.8, sr=SR):
+    """RBJ cookbook biquad as a one-section sos: 'peak', 'low', or 'high' shelf."""
+    A = 10 ** (gain_db / 40.0)
+    w = 2 * math.pi * hz / sr
+    cw, sw = math.cos(w), math.sin(w)
+    if kind == "peak":
+        alpha = sw / (2 * q)
+        b = [1 + alpha * A, -2 * cw, 1 - alpha * A]
+        d = [1 + alpha / A, -2 * cw, 1 - alpha / A]
+    else:
+        alpha = sw / 2 * math.sqrt(2.0)              # shelf slope S = 1
+        sa = 2 * math.sqrt(A) * alpha
+        if kind == "low":
+            b = [A * ((A + 1) - (A - 1) * cw + sa), 2 * A * ((A - 1) - (A + 1) * cw),
+                 A * ((A + 1) - (A - 1) * cw - sa)]
+            d = [(A + 1) + (A - 1) * cw + sa, -2 * ((A - 1) + (A + 1) * cw),
+                 (A + 1) + (A - 1) * cw - sa]
+        else:
+            b = [A * ((A + 1) + (A - 1) * cw + sa), -2 * A * ((A - 1) + (A + 1) * cw),
+                 A * ((A + 1) + (A - 1) * cw - sa)]
+            d = [(A + 1) - (A - 1) * cw + sa, 2 * ((A - 1) - (A + 1) * cw),
+                 (A + 1) - (A - 1) * cw - sa]
+    b, d = np.array(b) / d[0], np.array(d) / d[0]
+    return np.concatenate([b, d])[None, :]
+
+
+OCTAVES = (63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+
+
+def octave_profile(a, sr=SR):
+    """Power per octave band in dB, relative to the 1 kHz octave."""
+    m = mono(a)
+    f, p = signal.welch(m, sr, nperseg=16384)
+    out = []
+    for c in OCTAVES:
+        sel = (f >= c / math.sqrt(2)) & (f < c * math.sqrt(2))
+        out.append(10 * math.log10(float(p[sel].sum()) + 1e-20))
+    out = np.array(out)
+    return out - out[OCTAVES.index(1000)]
+
+
+# The adaptive EQ's four bands: (kind, Hz, Q, (min dB, max dB)). Low-mid cut and
+# high cut are allowed to go further than the boosts — those are the two ways these
+# mixes go wrong.
+TONAL_BANDS = (("low", 90.0, 0.7, (-4.0, 3.0)),
+               ("peak", 300.0, 0.9, (-6.0, 1.5)),
+               ("peak", 1600.0, 0.8, (-1.0, 4.0)),
+               ("high", 5000.0, 0.7, (-6.0, 3.0)))
+
+
+def tonal_match(a, target, strength=0.6, sr=SR, analyse=None):
+    """EQ `a` part of the way toward a target octave balance. Returns (out, gains).
+
+    The albums run from murky to glassy (loop-bus centroid 870 Hz on Fela, 5.6 kHz on
+    On The Corner), so no fixed tilt suits them all. The four band gains are a bounded
+    least-squares fit of the measured octave profile to `target` (overall level is a
+    free parameter — loudness is the master's job), scaled by `strength` so the
+    correction only moves part of the way.
+    """
+    from scipy.optimize import lsq_linear
+    a = to_stereo(a)
+    prof = octave_profile(a if analyse is None else analyse, sr)
+    want = np.array([target[c] for c in OCTAVES]) - prof
+    # each band's response at each octave centre, per dB of gain
+    cols = []
+    for kind, hz, q, _b in TONAL_BANDS:
+        sos = _rbj(kind, hz, 6.0, q, sr)
+        _w, h = signal.sosfreqz(sos, worN=np.array(OCTAVES, dtype=float), fs=sr)
+        cols.append(20 * np.log10(np.abs(h) + 1e-12) / 6.0)
+    A = np.column_stack(cols + [np.ones(len(OCTAVES))])
+    lo = [b[0] / strength for *_x, b in TONAL_BANDS] + [-60.0]
+    hi = [b[1] / strength for *_x, b in TONAL_BANDS] + [60.0]
+    fit = lsq_linear(A, want, bounds=(lo, hi)).x
+    gains = [round(float(g) * strength, 2) for g in fit[:-1]]
+    out = a
+    for (kind, hz, q, _b), g in zip(TONAL_BANDS, gains):
+        if abs(g) >= 0.1:
+            out = signal.sosfilt(_rbj(kind, hz, g, q, sr), out, axis=0).astype(np.float32)
+    return out, dict(zip(("low", "lowmid", "presence", "high"), gains))
+
+
+def split_bands(a, hz, sr=SR):
+    """(low, high) with low + high == a exactly.
+
+    The high band is the remainder rather than a second filter, so recombining is
+    perfect whatever the gain applied to either side — no crossover notch.
+    """
+    a = to_stereo(a)
+    low = lpf(lpf(a, hz, sr, order=2), hz, sr, order=2)      # LR4-shaped lowpass
+    return low, (a - low).astype(np.float32)
+
+
 # ---------------------------------------------------------------- reverb
 
 _IR_CACHE = {}
@@ -368,9 +500,19 @@ def reverb_ir(seconds=2.6, sr=SR, damp_hz=6500.0, predelay_ms=18.0, seed=7):
     return ir
 
 
+# The wet path's level relative to its input: convolving with a peak-normalized
+# noise IR is a big gain (measured +12.7 dB RMS for a 1.3 s IR, +13.7 for 4.2 s on
+# drum hits). Anything that takes `wet_only=True` and adds it back must scale by
+# this, or "a little room" comes out louder than the dry signal.
+REVERB_WET_GAIN_DB = 13.0
+
+
 def reverb(a, wet=0.3, seconds=2.6, sr=SR, damp_hz=6500.0, predelay_ms=18.0,
            seed=7, wet_only=False):
-    """Convolution reverb via overlap-add (cheap even on 9-minute buffers)."""
+    """Convolution reverb via overlap-add (cheap even on 9-minute buffers).
+
+    `wet_only=True` returns the raw wet path, ~REVERB_WET_GAIN_DB above its input.
+    """
     a = to_stereo(a)
     ir = reverb_ir(seconds, sr, damp_hz, predelay_ms, seed)
     w = np.stack([signal.oaconvolve(a[:, c], ir[:, c], mode="full")
@@ -384,14 +526,8 @@ def reverb(a, wet=0.3, seconds=2.6, sr=SR, damp_hz=6500.0, predelay_ms=18.0,
 
 # ---------------------------------------------------------------- ducking / delay
 
-def duck(a, onsets_s, depth_db=4.0, attack_ms=8.0, release_ms=180.0, sr=SR):
-    """Sidechain-style gain envelope: dip at each onset time, ease back.
-
-    Cheaper and more predictable than a real compressor, and it is what makes a
-    loop bus sit under a four-on-the-floor kick.
-    """
-    a = to_stereo(a)
-    n = a.shape[0]
+def duck_gain(n, onsets_s, depth_db=4.0, attack_ms=8.0, release_ms=180.0, sr=SR):
+    """The gain curve `duck` applies: a dip at each onset, easing back."""
     g = np.ones(n, dtype=np.float32)
     na, nr = max(1, int(attack_ms * sr / 1000)), max(1, int(release_ms * sr / 1000))
     floor = db2lin(-abs(depth_db))
@@ -404,7 +540,36 @@ def duck(a, onsets_s, depth_db=4.0, attack_ms=8.0, release_ms=180.0, sr=SR):
             continue
         j = min(n, i + shape.size)
         g[i:j] = np.minimum(g[i:j], shape[:j - i])
+    return g
+
+
+def duck(a, onsets_s, depth_db=4.0, attack_ms=8.0, release_ms=180.0, sr=SR):
+    """Sidechain-style gain envelope: dip at each onset time, ease back.
+
+    Cheaper and more predictable than a real compressor, and it is what makes a
+    loop bus sit under a four-on-the-floor kick.
+    """
+    a = to_stereo(a)
+    g = duck_gain(a.shape[0], onsets_s, depth_db, attack_ms, release_ms, sr)
     return (a * g[:, None]).astype(np.float32)
+
+
+def duck_low(a, onsets_s, split_hz=180.0, low_db=8.0, high_db=1.0, attack_ms=6.0,
+             release_ms=110.0, sr=SR):
+    """Duck only the LOW band hard against the kick; barely touch the rest.
+
+    Ducking the whole loop bus 4 dB on every synth kick pumped the album's hats and
+    snares four times a bar — the part of the borrowed drums that carries their
+    character was being modulated to make room for something that only lives below
+    ~150 Hz. Split, duck the bottom, leave the top steady.
+    """
+    a = to_stereo(a)
+    if not len(onsets_s):
+        return a
+    low, high = split_bands(a, split_hz, sr)
+    gl = duck_gain(a.shape[0], onsets_s, low_db, attack_ms, release_ms, sr)
+    gh = duck_gain(a.shape[0], onsets_s, high_db, attack_ms, release_ms, sr)
+    return (low * gl[:, None] + high * gh[:, None]).astype(np.float32)
 
 
 def echo(a, delay_s, repeats=6, decay_db=-4.5, lp_start=6000.0, lp_factor=0.86,
@@ -429,27 +594,145 @@ def echo(a, delay_s, repeats=6, decay_db=-4.5, lp_start=6000.0, lp_factor=0.86,
     return out
 
 
-def limiter(a, ceiling_db=-0.6, lookahead_ms=3.0, release_ms=60.0, sr=SR):
-    """Lookahead peak limiter so the climax can be dense without clipping.
+def _oversampled_peak(a, sr=SR, factor=4):
+    """Per-sample peak of |a| measured on a 4x-oversampled copy, so inter-sample
+    peaks count. Returns a length-n array aligned to `a`."""
+    n = a.shape[0]
+    try:
+        import soxr
+        os_ = np.abs(soxr.resample(np.ascontiguousarray(a), sr, sr * factor,
+                                   quality="HQ"))
+    except ImportError:                    # pragma: no cover
+        return np.max(np.abs(a), axis=1)
+    m = min(n * factor, os_.shape[0]) // factor
+    peak = np.max(os_[:m * factor].reshape(m, factor, -1), axis=(1, 2))
+    peak = np.pad(peak, (0, n - m), mode="edge") if m < n else peak[:n]
+    # the resampler's anti-alias filter rolls off the very top, so on content near
+    # Nyquist the oversampled copy can read LOWER than the samples themselves
+    return np.maximum(peak, np.max(np.abs(a), axis=1))
 
-    Fully vectorized: a max-filter over |x| gives the lookahead/hold envelope,
-    then the required gain reduction is smoothed with a moving average so it
-    eases in and out instead of stepping.
+
+def true_peak_dbfs(a, sr=SR):
+    p = float(np.max(_oversampled_peak(to_stereo(a), sr))) if np.size(a) else 0.0
+    return 20 * math.log10(p) if p > 1e-12 else -np.inf
+
+
+def limiter(a, ceiling_db=-1.0, lookahead_ms=5.0, release_ms=80.0, sr=SR):
+    """Lookahead true-peak limiter (the mashup-app one, in this layout).
+
+    The detector runs 4x oversampled so inter-sample peaks count; the gain is the
+    minimum over the lookahead window, then ramped over the same length, so it is
+    already fully down when the peak arrives and never steps; release is an
+    exponential at block rate.
+
+    It replaces a max-filter/box-smoother design whose `min(smoothed, need)` put the
+    raw step straight back: measured, it jumped gain by up to 3.7 dB between two
+    adjacent samples on every limited transient — at both ends of the hold window.
     """
-    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+    from scipy.ndimage import minimum_filter1d, uniform_filter1d
     a = to_stereo(a)
-    if a.shape[0] == 0:
+    n = a.shape[0]
+    if n == 0:
         return a
-    ceil = db2lin(ceiling_db)
-    peak = np.max(np.abs(a), axis=1)
-    la = max(1, int(lookahead_ms * sr / 1000))
-    rel = max(la, int(release_ms * sr / 1000))
-    # hold the peak across the release window (and look ahead by `la`)
-    env = maximum_filter1d(peak, size=2 * rel + 1, mode="nearest")
-    need = np.where(env > ceil, ceil / np.maximum(env, 1e-9), 1.0).astype(np.float32)
-    g = uniform_filter1d(need, size=2 * la + 1, mode="nearest")
-    g = np.minimum(g, need)          # never let smoothing undo the reduction
-    return (a * g[:, None]).astype(np.float32)
+    peak = _oversampled_peak(a, sr)
+    g = np.minimum(1.0, db2lin(ceiling_db) / np.maximum(peak, 1e-9)).astype(np.float32)
+    h = max(1, int(lookahead_ms * sr / 2000))
+    # min over [i, i+2h] (look ahead), then the mean over [i-2h, i]: every value in
+    # that mean already covers sample i, so the ramp never lets a peak through and
+    # reaches full reduction exactly on it
+    g = minimum_filter1d(g, size=2 * h + 1, origin=-h, mode="nearest")
+    g = uniform_filter1d(g, size=2 * h + 1, origin=h, mode="nearest")
+    blk = max(1, sr // 1000)
+    nb = n // blk + 1
+    gb = np.pad(g, (0, nb * blk - n), mode="edge").reshape(nb, blk).min(axis=1)
+    rel = math.exp(-1.0 / max(1.0, release_ms))
+    out_b = np.empty(nb, dtype=np.float32)
+    e = 1.0
+    for i, v in enumerate(gb.tolist()):
+        e = v if v < e else v + rel * (e - v)
+        out_b[i] = e
+    smooth = np.interp(np.arange(n), np.arange(nb) * blk + blk / 2.0, out_b)
+    return (a * np.minimum(g, smooth).astype(np.float32)[:, None]).astype(np.float32)
+
+
+def lufs(a, sr=SR):
+    """Integrated loudness (EBU R128), via Essentia — already a hard dependency."""
+    a = to_stereo(a)
+    if a.shape[0] < sr // 2:
+        return dbfs(a)
+    try:
+        import essentia.standard as es
+        return float(es.LoudnessEBUR128(sampleRate=sr)(
+            np.ascontiguousarray(a, dtype=np.float32))[2])
+    except Exception:                      # noqa: BLE001 - rough stand-in
+        return dbfs(a) + 3.0
+
+
+def stutter(bus, start, length, piece, decay=0.15):
+    """Beat-repeat in place: fill bus[start:start+length] with repeats of its own
+    first `piece` samples (short ramps on each so the repeats don't click)."""
+    start, length, piece = int(start), int(length), int(piece)
+    if start < 0 or piece < 64 or start + piece > bus.shape[0]:
+        return
+    p = bus[start:start + piece].copy()
+    r = max(2, int(0.0015 * SR))
+    p[:r] *= np.linspace(0, 1, r, dtype=np.float32)[:, None]
+    p[-r:] *= np.linspace(1, 0, r, dtype=np.float32)[:, None]
+    reps = max(1, length // piece)
+    for k in range(reps):
+        j = start + k * piece
+        m = min(piece, bus.shape[0] - j, start + length - j)
+        if m <= 0:
+            break
+        bus[j:j + m] = p[:m] * (1.0 - decay * k / reps)
+
+
+def reverse_span(bus, start, length):
+    """Play bus[start:start+length] backwards, in place, with edge ramps."""
+    start, length = int(start), int(length)
+    if start < 0 or length < 64 or start + length > bus.shape[0]:
+        return
+    seg = bus[start:start + length][::-1].copy()
+    bus[start:start + length] = fade(seg, in_s=0.003, out_s=0.003)
+
+
+def gate_span(bus, start, length, step, pattern=(1, 0, 1, 1)):
+    """Chop bus[start:start+length] into `step`-long slices, muting the 0s."""
+    start, length, step = int(start), int(length), int(step)
+    if start < 0 or step < 64:
+        return
+    r = max(2, int(0.002 * SR))
+    for k in range(max(1, length // step)):
+        if pattern[k % len(pattern)]:
+            continue
+        j = start + k * step
+        e = min(bus.shape[0], j + step)
+        if e - j <= 2 * r:
+            continue
+        g = np.zeros(e - j, np.float32)
+        g[:r] = np.linspace(1, 0, r, dtype=np.float32)
+        g[-r:] = np.linspace(0, 1, r, dtype=np.float32)
+        bus[j:e] *= g[:, None]
+
+
+def tape_stop(bus, start, length):
+    """Tape-stop in place: read bus[start:] at a speed sliding from 1x to ~0, so the
+    pitch falls with it; silent once stopped."""
+    start, length = int(start), int(length)
+    if start < 0 or length < 64:
+        return
+    region = bus[start:start + length + 2].copy()
+    n = min(length, region.shape[0] - 2)
+    if n < 64:
+        return
+    t = np.arange(n, dtype=np.float64) / n
+    spd = np.maximum((1.0 - t) ** 1.6, 0.02)
+    pos = np.cumsum(spd) - spd[0]
+    xp = np.arange(region.shape[0], dtype=np.float64)
+    env = np.minimum(1.0, (1.0 - t) / 0.15).astype(np.float32)
+    for ch in range(bus.shape[1]):
+        bus[start:start + n, ch] = np.interp(pos, xp, region[:, ch]).astype(np.float32) * env
+    bus[start + n:] = 0.0
 
 
 def mix_at(bus, clip, start_sample, gain=1.0):

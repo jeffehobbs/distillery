@@ -456,7 +456,10 @@ def test_build_envelope():
     intro = [b.index for b in p.bars if b.section == "intro"]
     ci = int(np.mean(climax) * config.SEC_PER_BAR * config.SR)
     ii = int(np.mean(intro) * config.SEC_PER_BAR * config.SR)
-    check("loops are louder at the climax than in the intro", env[ci] > env[ii] * 2)
+    # >= 3.5 dB: the intro now features the album's drums rather than hiding them
+    # under a drone, so it sits closer to the climax than the old 6 dB
+    check("loops are louder at the climax than in the intro", env[ci] > env[ii] * 1.5,
+          f"{20 * math.log10(env[ci] / env[ii]):.1f} dB")
 
 
 def test_bed_synthesis():
@@ -466,9 +469,10 @@ def test_bed_synthesis():
     bed, ktimes, _ = techno.render_bed(p, "A", "minor", rng)
     check("bed renders finite audio", np.all(np.isfinite(bed)) and bed.shape[1] == 2)
     check("bed is not silent", audio.dbfs(bed) > -40, f"{audio.dbfs(bed):.1f} dBFS")
-    check("kick onsets land on the beat grid",
-          all(abs((t / config.SEC_PER_BEAT) % 0.5) < 1e-6 for t in ktimes),
-          f"{len(ktimes)} onsets")
+    check("kick onsets land on the 16th grid",
+          all(abs(((t / config.SEC_PER_BEAT) * 4) - round((t / config.SEC_PER_BEAT) * 4))
+              < 1e-6 for t in ktimes),
+          f"{len(ktimes)} onsets ({p.kit['groove']} groove)")
     kick_bars = {int(t // config.SEC_PER_BAR) for t in ktimes}
     no_kick = {b.index for b in p.bars if not b.kick}
     check("no kick in the bars that asked for none", not (kick_bars & no_kick))
@@ -565,16 +569,50 @@ def test_fx():
                                 "drive_db": 9.0},
                  "phaser-drift": {"name": name, "bar": 100, "bars": 8, "rate": 0.22},
                  "tape-warp": {"name": name, "bar": 100, "bars": 8,
-                               "semitones": -0.25}}[name]
+                               "semitones": -0.25},
+                 "beat-repeat": {"name": name, "bar": 100, "bars": 1},
+                 "mute-drop": {"name": name, "bar": 100, "bars": 1, "beats": 1.0},
+                 "half-time": {"name": name, "bar": 100, "bars": 2}}[name]
         loop_bus = audio.to_stereo(rng.normal(0, 0.1, (n, 2)).astype(np.float32))
         atmos = audio.to_stereo(rng.normal(0, 0.1, (n, 2)).astype(np.float32))
-        before = (loop_bus.copy(), atmos.copy())
-        line = fx.apply_delight(d, loop_bus, atmos, sr)
-        changed = (not np.allclose(loop_bus, before[0]) or
-                   not np.allclose(atmos, before[1]))
-        finite = np.all(np.isfinite(loop_bus)) and np.all(np.isfinite(atmos))
+        tex = audio.to_stereo(rng.normal(0, 0.1, (n, 2)).astype(np.float32))
+        bed = audio.to_stereo(rng.normal(0, 0.1, (n, 2)).astype(np.float32))
+        before = (loop_bus.copy(), atmos.copy(), tex.copy(), bed.copy())
+        line = fx.apply_delight(d, loop_bus, atmos, sr, texture_bus=tex, bed_bus=bed)
+        changed = any(not np.allclose(a, b) for a, b in
+                      zip((loop_bus, atmos, tex, bed), before))
+        finite = all(np.all(np.isfinite(a)) for a in (loop_bus, atmos, tex, bed))
         check(f"delight '{name}' applies, changes the mix, stays finite",
               changed and finite and not line.startswith("!!"), line)
+
+    # no delight may click at its edges: on a pure sine, the sample-to-sample step at
+    # either boundary must be no bigger than the steps inside the processed span
+    t = np.arange(n, dtype=np.float32) / sr
+    clicks = []
+    for name in fx.DELIGHTS:
+        if name in ("mute-drop", "beat-repeat"):
+            continue                      # deliberate gaps/repeats, own ramps
+        d = {"filter-sweep": {"f_start": 16000.0, "f_end": 600.0, "bars": 8},
+             "reverb-throw": {"bars": 1, "wet": 0.85},
+             "dub-echo": {"bars": 4, "beats": 0.75, "feedback": 0.55},
+             "drum-crush": {"bars": 8, "bits": 7.0, "drive_db": 9.0},
+             "phaser-drift": {"bars": 8, "rate": 0.22},
+             "tape-warp": {"bars": 8, "semitones": -0.25},
+             "half-time": {"bars": 2}}[name]
+        d = {"name": name, "bar": 100, **d}
+        sine = audio.to_stereo((0.3 * np.sin(2 * np.pi * 110 * t)).astype(np.float32))
+        bus = sine.copy()
+        tex = sine.copy()
+        fx.apply_delight(d, bus, sine.copy(), sr, texture_bus=tex)
+        target = tex if name == "phaser-drift" else bus
+        s, e = fx._slice(target, d["bar"], d["bars"], sr)
+        steps = np.abs(np.diff(target[:, 0]))
+        inside = float(np.max(steps[s + 400:e - 400])) if e - s > 1000 else 0.0
+        ref = max(inside, float(np.max(np.abs(np.diff(sine[:, 0])))))
+        edge = max(float(np.max(steps[s - 3:s + 3])), float(np.max(steps[e - 3:e + 3])))
+        if edge > ref * 1.5:
+            clicks.append(f"{name} {edge / ref:.1f}x")
+    check("no delight clicks at its edges", not clicks, ", ".join(clicks) or "all smooth")
 
     # drum-crush drives the signal; it must not steal the master's headroom
     loop_bus = audio.to_stereo(rng.normal(0, 0.1, (n, 2)).astype(np.float32))
@@ -584,6 +622,252 @@ def test_fx():
     check("drum-crush is peak-matched (no headroom grab)",
           audio.peak_dbfs(loop_bus) <= pk_before + 0.5,
           f"{pk_before:.2f} -> {audio.peak_dbfs(loop_bus):.2f} dBFS")
+
+
+def test_sound_quality():
+    """The DSP faults found in the October 2026 review, each pinned by a check."""
+    print("\nsound quality")
+    from scipy import signal
+    sr = config.SR
+    z = np.random.default_rng(1).normal(0, 0.1, (sr * 4, 2)).astype(np.float32)
+
+    def hf_loss(y):
+        f, pw = signal.welch(y[:, 0], sr, nperseg=4096)
+        lv = lambda lo, hi: 10 * np.log10(pw[(f >= lo) & (f < hi)].mean())
+        return lv(12000, 16000) - lv(200, 2000)
+    out, _beats, _rate = loops.retime(z, 8, 115.0, target_bpm=120.0)
+    check("retiming keeps the cymbals (12-16 kHz within 0.5 dB)",
+          abs(hf_loss(out) - hf_loss(z)) < 0.5,
+          f"{hf_loss(out) - hf_loss(z):+.2f} dB (linear interpolation was -5.1)")
+
+    # wrapping at the target tempo: no bump at the head of every repeat
+    n_loop = int(round(8 * 60 / 115.0 * sr))
+    n_x = int(round(config.XFADE_MS * sr / 1000))
+    raw = z[:n_loop + 2 * n_x + 256]
+    w, _b, _r = loops.retime(raw, 8, 115.0, target_bpm=120.0, n_loop=n_loop)
+    head, body = audio.dbfs(w[:n_x]), audio.dbfs(w[n_x:])
+    check("retimed loops have no level bump at the loop point",
+          abs(head - body) < 1.0, f"head {head - body:+.2f} dB vs body (was +2.5)")
+    check("a retimed loop is still exactly its beat length",
+          w.shape[0] == int(round(8 * 60 / 120.0 * sr)), f"{w.shape[0]} samples")
+
+    # the limiter must never step its gain
+    x = np.full((sr, 2), 0.3, np.float32)
+    x[22050:22450] = 0.9
+    y = audio.limiter(x, ceiling_db=-6.0)
+    g = y[:, 0] / x[:, 0]
+    jump = float(np.max(np.abs(np.diff(g))))
+    check("limiter gain never jumps between adjacent samples", jump < 0.01,
+          f"max step {jump:.4f} (the old design stepped 0.265 here)")
+    check("limiter holds the ceiling, true peak included",
+          audio.true_peak_dbfs(y) <= -6.0 + 0.1, f"{audio.true_peak_dbfs(y):.2f} dBTP")
+
+    lo, hi = audio.split_bands(z, 180.0)
+    check("band split recombines exactly", float(np.max(np.abs(lo + hi - z))) < 1e-5)
+    hiss = audio.hpf(z, 3000.0)
+    dl = audio.duck_low(hiss, [0.5, 1.0, 1.5], low_db=8.0, high_db=1.0)
+    check("low-band duck leaves the hats steady (<1.2 dB dip)",
+          audio.dbfs(hiss) - audio.dbfs(dl) < 1.2,
+          f"{audio.dbfs(hiss) - audio.dbfs(dl):.2f} dB")
+    pk = audio.peaking(z, 320.0, -3.0)
+    f, a = signal.welch(z[:, 0], sr, nperseg=8192)
+    _f, b = signal.welch(pk[:, 0], sr, nperseg=8192)
+    at = lambda hz: 10 * np.log10(b[np.argmin(abs(f - hz))] / a[np.argmin(abs(f - hz))])
+    check("de-mud bell cuts the low-mids and leaves the top alone",
+          at(320) < -2.0 and abs(at(8000)) < 0.3, f"320 Hz {at(320):+.1f}, 8 kHz {at(8000):+.1f}")
+
+    # a loop normalized to -18 dBFS RMS with a 22 dB crest has peaks at +4 dBFS: the
+    # file it is written to must keep them (24-bit integer wavs clamped them)
+    tmp = config.TMP_DIR / "selftest_float.wav"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    spiky = np.zeros((sr // 2, 2), np.float32)
+    spiky[::4410] = 1.0
+    spiky += np.random.default_rng(2).normal(0, 0.01, spiky.shape).astype(np.float32)
+    spiky = audio.normalize_rms(spiky, config.LOOP_TARGET_DBFS)
+    audio.write(tmp, spiky, subtype="FLOAT")
+    back = audio.read(tmp)
+    tmp.unlink(missing_ok=True)
+    check("loop files keep peaks above full scale (no write-time clipping)",
+          abs(audio.peak_dbfs(back) - audio.peak_dbfs(spiky)) < 0.01,
+          f"peak {audio.peak_dbfs(spiky):+.1f} dBFS written, {audio.peak_dbfs(back):+.1f} read")
+    # a body-dominated loop (like real drums) with a few Demucs-style outlier spikes
+    body = np.random.default_rng(3).normal(0, 0.1, (sr, 2)).astype(np.float32)
+    body[::11025] = 4.0
+    body = audio.normalize_rms(body, config.LOOP_TARGET_DBFS)
+    p2 = config.TMP_DIR / "selftest_crest.wav"
+    audio.write(p2, body, subtype="FLOAT")
+    capped = render._loop_audio(str(p2), {}, max_crest_db=config.LOOP_MAX_CREST_DB)
+    p2.unlink(missing_ok=True)
+    crest = audio.peak_dbfs(capped) - audio.dbfs(body)
+    check(f"peaky loops are limited cleanly to {config.LOOP_MAX_CREST_DB:g} dB over "
+          "their RMS", crest <= config.LOOP_MAX_CREST_DB + 0.1 and
+          audio.dbfs(body) - audio.dbfs(capped) < 1.5,
+          f"crest {audio.peak_dbfs(body) - audio.dbfs(body):.1f} -> {crest:.1f} dB, "
+          f"level {audio.dbfs(capped) - audio.dbfs(body):+.2f} dB")
+
+    # reverbs that add a wet-only path back in must account for its ~13 dB gain
+    hits = np.zeros((sr * 2, 2), np.float32)
+    r = np.random.default_rng(0)
+    for k in range(8):
+        i = k * sr // 4
+        hits[i:i + 4000] += (r.normal(0, 0.3, (4000, 1))
+                             * np.exp(-np.arange(4000) / 600)[:, None]).astype(np.float32)
+    roomy = fx.room_send(hits, sr, mix=config.LOOP_REVERB_MAX)
+    room_db = audio.dbfs(roomy[:hits.shape[0]] - hits) - audio.dbfs(hits)
+    check("the loop room sits well under the dry drums at its widest",
+          room_db < -9.0, f"room {room_db:+.1f} dB vs dry")
+    bus = np.tile(hits, (60, 1))
+    pk0 = audio.peak_dbfs(bus)
+    fx.apply_delight({"name": "mute-drop", "bar": 20, "bars": 1, "beats": 1.0},
+                     bus, np.zeros_like(bus), sr)
+    check("a mute-drop's reverb tail never peaks above the drums it follows",
+          audio.peak_dbfs(bus) <= pk0 + 0.5, f"{pk0:.1f} -> {audio.peak_dbfs(bus):.1f} dBFS")
+
+
+def test_shapes(seeds=60):
+    """Two runs of the same length must not be the same piece."""
+    print("\nper-run shape variety")
+    pool, tex = _fake_pool(), _fake_texture()
+    from collections import Counter
+    seen = {"variant": Counter(), "intro": Counter(), "ending": Counter(),
+            "groove": Counter(), "hats": Counter()}
+    silent_open, bad_fill, phrase_bad = 0, 0, 0
+    for s in range(1, seeds + 1):
+        p = arrange.build_plan(pool, key="C", key_scale="minor", total_bars=84, seed=s,
+                               form="single", texture_pool=tex)
+        seen["variant"][p.variant] += 1
+        seen["intro"][p.intro] += 1
+        seen["ending"][p.ending] += 1
+        seen["groove"][p.kit["groove"]] += 1
+        seen["hats"][p.kit["hats"]] += 1
+        # something real from the first downbeat: the album's drums or the kit
+        b0 = p.bars[0]
+        lead0 = any(e.bar == 0 and e.role == "lead" for e in p.loop_events)
+        tex0 = any(e.bar == 0 and e.kind == "texture" for e in p.loop_events)
+        if not (lead0 or tex0 or (b0.kick and p.kit["groove"] != "none") or b0.hats):
+            silent_open += 1
+        for f in p.fills:
+            if not (0 <= f["bar"] < p.total_bars and 0 <= f["beat"] < 4
+                    and f["beat"] + f["beats"] <= 4.0 + 1e-9):
+                bad_fill += 1
+        # sections start on 4-bar phrase lines, the intro excepted (it has its own
+        # length) and the section after it absorbs the difference
+        for sec in p.sections[2:]:
+            if sec["start_bar"] % 2:
+                phrase_bad += 1
+        if arrange.check_overlaps(p) or arrange.check_self_overlaps(p):
+            bad_fill += 1000
+    for k, c in seen.items():
+        need = {"variant": 3, "intro": 4, "ending": 4, "groove": 3, "hats": 3}[k]
+        check(f"{seeds} seeds use at least {need} different {k}s", len(c) >= need,
+              ", ".join(f"{n} {v}" for v, n in sorted(c.items())))
+    check("no run opens on silence (drums or kit from the first downbeat)",
+          silent_open == 0, f"{silent_open} silent openings")
+    check("every fill lands inside its bar and the overlap rules still hold",
+          bad_fill == 0, f"{bad_fill} problems")
+    check("sections start on even bars (phrase-aligned)", phrase_bad == 0,
+          f"{phrase_bad} odd starts")
+    a = arrange.build_plan(pool, key="C", key_scale="minor", total_bars=84, seed=9,
+                           form="single")
+    b = arrange.build_plan(pool, key="C", key_scale="minor", total_bars=84, seed=9,
+                           form="single")
+    check("a seed reproduces its shape, kit and fills exactly",
+          (a.variant, a.intro, a.ending, a.kit, a.fills) ==
+          (b.variant, b.intro, b.ending, b.kit, b.fills))
+    c = arrange.build_plan(pool, key="C", key_scale="minor", total_bars=84, seed=9,
+                           form="single", intro="cold")
+    check("forcing the intro leaves the rest of the seed's shape alone",
+          c.intro == "cold" and (c.variant, c.ending, c.kit) == (a.variant, a.ending, a.kit))
+    for v in sorted({v for f in arrange.VARIANTS.values() for v in f}):
+        for form, vs in arrange.VARIANTS.items():
+            if v not in vs:
+                continue
+            bars = arrange.bars_for_minutes(arrange.FORMS[form][1])
+            alloc = arrange._section_bars(bars, form, v)
+            if sum(alloc) != bars or min(alloc) < 4:
+                check(f"variant {form}/{v} allocates sanely", False, str(alloc))
+    check("every variant allocates exactly, no section under 4 bars", True)
+    # kick drops really drop kicks; the bed honours the run's groove
+    p = arrange.build_plan([], key="A", key_scale="minor", total_bars=40, seed=3)
+    p.fills = [{"bar": 20, "beat": 2.0, "beats": 2.0, "kind": "kick-drop"}]
+    p.kit = dict(p.kit, groove="four", kick_beats=[0.0, 1.0, 2.0, 3.0])
+    for b in p.bars:
+        b.kick = True
+    kt, _g = techno._kick_times(p, np.random.default_rng(1), p.kit)
+    t0 = 20 * config.SEC_PER_BAR
+    dropped = [t for t in kt if t0 + 2 * config.SEC_PER_BEAT - 1e-6 <= t < t0 + config.SEC_PER_BAR]
+    check("a kick-drop fill removes the kicks it covers", not dropped, f"{dropped}")
+    p.kit = dict(p.kit, groove="none", kick_beats=[])
+    kt, _g = techno._kick_times(p, np.random.default_rng(1), p.kit)
+    check("a 'none' groove has no synth kick at all", kt == [])
+    thin = {techno.kit_design(np.random.default_rng([s, 202]), album_low_share=0.01)["groove"]
+            for s in range(1, 61)}
+    full = {techno.kit_design(np.random.default_rng([s, 202]), album_low_share=0.5)["groove"]
+            for s in range(1, 61)}
+    check("albums whose drums have no bottom never lose the synth kick",
+          "none" not in thin and "none" in full, f"thin {sorted(thin)} / full {sorted(full)}")
+
+
+def test_master_loudness():
+    print("\nmaster loudness")
+    sr = config.SR
+    tmp = config.TMP_DIR / "selftest_master"
+    tmp.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(4)
+    try:
+        pool = []
+        for t in range(1, 5):
+            n = int(2.0 * sr)
+            x = audio.to_stereo((rng.normal(0, 0.3, n) * audio.exp_decay(n, sr, 0.15))
+                                .astype(np.float32))
+            pth = tmp / f"m{t}.wav"
+            audio.write(pth, audio.normalize_rms(x, config.LOOP_TARGET_DBFS))
+            for i in range(6):
+                pool.append({"id": f"m{t}_{i}", "track_no": t, "track_name": f"s{t}",
+                             "wav": str(pth), "out_bars": 1.0, "loopability": 0.6,
+                             "onset_density": 3.0 + i, "centroid_hz": 2500.0,
+                             "texture": "mid-mid"})
+        lo = None
+        for ending in ("button", "tape-stop"):
+            plan = arrange.build_plan(pool, key="A", key_scale="minor", total_bars=48,
+                                      seed=6, intro="cold", ending=ending)
+            master, info = render.render(plan, None, verbose=False)
+            lufs = audio.lufs(master)
+            ok = (abs(lufs - config.MASTER_LUFS) < 1.0 or
+                  info["limiter_gr_db"] >= config.MASTER_MAX_GR_DB - 0.3)
+            check(f"master lands on {config.MASTER_LUFS:g} LUFS unless the GR cap binds "
+                  f"({ending} ending)", ok,
+                  f"{lufs:.1f} LUFS, GR {info['limiter_gr_db']:.1f} dB")
+            check(f"true peak stays under {config.MASTER_TRUE_PEAK:g} dBTP ({ending})",
+                  audio.true_peak_dbfs(master) <= config.MASTER_TRUE_PEAK + 0.05,
+                  f"{audio.true_peak_dbfs(master):.2f} dBTP")
+            if ending == "button":
+                bar_n = int(round(config.SEC_PER_BAR * sr))
+                lo = audio.lufs(master[:2 * bar_n])
+                check("the cold open is audible from the first bar (> -30 LUFS)",
+                      lo > -30.0, f"first two bars {lo:.1f} LUFS")
+                check("a button ending rings past the last bar",
+                      master.shape[0] > int(round(48 * config.SEC_PER_BAR * sr)))
+            else:
+                check("a tape-stop ends exactly on the last bar, in silence",
+                      master.shape[0] == int(round(48 * config.SEC_PER_BAR * sr)) and
+                      audio.peak_dbfs(master[-200:]) < -60)
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_speech_filter():
+    print("\nnightly picker skips talk albums")
+    from . import nightly
+    cases = {"Bill Cosby, Revenge (no genre tag)": (0.166, 6.96, True),
+             "Dion McGregor, Dreams Again ('Unclassifiable')": (0.135, 11.15, True),
+             "a typical album": (0.07, 5.0, False),
+             "A Tribe Called Quest, The Low End Theory": (0.128, 5.5, False),
+             "an album with no chord data": (None, None, False)}
+    for name, (c, d, want) in cases.items():
+        check(f"{'skips' if want else 'keeps'} {name}",
+              nightly.sounds_like_speech(c, d) == want)
 
 
 def test_delight_placement(seeds=40):
@@ -729,6 +1013,10 @@ def main():
     test_bassline()
     test_fx()
     test_delight_placement()
+    test_sound_quality()
+    test_shapes()
+    test_master_loudness()
+    test_speech_filter()
     test_library()
     test_posting_gates()
     test_nightly_state()

@@ -1,17 +1,21 @@
-"""The arrangement: what plays where, over 270 bars (9:00 at 120 BPM).
+"""The arrangement: what plays where.
 
-Shape is a long build with two breakdowns:
+The long form is a build with two breakdowns:
 
     intro  pulse  groove-1  build-1  bd-1  groove-2  build-2  bd-2  climax  outro
      16     16      32        32      16     40        32      12     48      26
 
-Excitement is built with five knobs moving together, not just "more loops":
+Shorter forms have fewer sections, and each form has several VARIANTS (an early
+drop, a slow burn, two peaks...). Each run also rolls an intro style, an ending and
+phrase-end fills, so two albums at the same length are no longer the same piece.
 
-  * layer count      0 -> 4 concurrent sample loops
-  * lowpass on loops ~700 Hz -> 18 kHz (the classic filter-opening build)
-  * loop gain        quiet under the bed -> level with it
-  * reverb           drenched and distant -> dry and present
-  * bed voices       pad/wash -> +kick -> +hats -> +clap/perc -> ghost kicks
+Excitement is built with knobs moving together, not just "more loops":
+
+  * layer count      1 -> 4 concurrent sample loops
+  * lowpass on loops ~4 kHz -> fully open (only deliberate moments go darker)
+  * loop gain        one smooth macro envelope from the energy curve
+  * reverb           a little roomier early -> dry and present
+  * bed voices       kit voices accumulating per the run's groove
 
 **Hard rule: two loops playing at the same time never come from the same song on
 the album.** Enforced at selection time by checking the candidate's track number
@@ -21,6 +25,8 @@ and re-verified afterwards by `check_overlaps`.
 import json
 import math
 from dataclasses import dataclass, field, asdict
+
+import numpy as np
 
 from . import config
 
@@ -62,6 +68,9 @@ class LoopEvent:
     semitones: float = 0.0
     delay_beats: float = 0.0      # dub throw on the event's tail (0 = none)
     delay_repeats: int = 0
+    role: str = ""                # "lead": the album's drums, featured (intro / coda)
+    sweep_from_hz: float = 0.0    # >0: lowpass opens from here to lpf_hz over the event
+    band: str = ""                # "radio": band-limited 300 Hz-3 kHz, a distant tease
 
     @property
     def end_bar(self):
@@ -84,6 +93,12 @@ class Plan:
     ideas: int = None
     bass: dict = None
     same_song_rule: bool = True   # False on albums too small to sustain it
+    variant: str = "classic"      # which shape of the form this run uses
+    intro: str = "drone"          # how the piece opens (INTRO_STYLES)
+    ending: str = "fade"          # how it lands (ENDINGS)
+    kit: dict = None              # this run's synth kit and groove (techno.kit_design)
+    fills: list = field(default_factory=list)   # phrase-end fills
+    lead: dict = None             # the loop featured in the intro / coda
 
 
 # Forms. Each is a list of (name, bars, e_start, e_end, lanes, flags); the bar
@@ -118,21 +133,25 @@ _EXTENDED = [   # one breakdown instead of two
 ]
 
 _SINGLE = [     # one groove, one build, one breakdown, one climax
-    ("intro",        8, 0.03, 0.12, 0, dict(kick=False, hats=False, sub=False, clap=False, perc=False)),
-    ("pulse",        8, 0.14, 0.28, 1, dict(kick=True,  hats=False, clap=False, perc=False)),
-    ("groove-1",    20, 0.30, 0.48, 2, dict(clap=False, perc=True)),
-    ("build-1",     24, 0.48, 0.70, 3, dict(clap=True,  perc=True)),
-    ("breakdown-1", 10, 0.62, 0.20, 1, dict(kick=False, hats=False, clap=False, perc=False)),
-    ("climax",      34, 0.80, 1.00, 4, dict(clap=True,  perc=True)),
-    ("outro",       16, 0.55, 0.04, 2, dict(clap=False, perc=True)),
+    # The old single opened on 8 bars of drone alone (-30 to -43 LUFS — on a social
+    # feed, a silent first ten seconds) and then 8 bars of muffled kick: about a
+    # quarter of a 2:48 piece passed before the album's drums were really heard, and
+    # it was the same quarter on every album. The intro is now short and its shape
+    # comes from the run's intro style; the pulse is gone.
+    ("intro",        6, 0.30, 0.42, 0, dict(kick=False, hats=False, sub=False, clap=False, perc=False)),
+    ("groove-1",    22, 0.40, 0.54, 2, dict(clap=False, perc=True)),
+    ("build-1",     22, 0.54, 0.74, 3, dict(clap=True,  perc=True)),
+    ("breakdown-1", 10, 0.60, 0.25, 1, dict(kick=False, hats=False, clap=False, perc=False)),
+    ("climax",      32, 0.82, 1.00, 4, dict(clap=True,  perc=True)),
+    ("outro",       12, 0.62, 0.20, 2, dict(clap=False, perc=True)),
 ]
 
 _SKETCH = [     # no pulse, no breakdown: state it, build it, land it
-    ("intro",        6, 0.05, 0.16, 0, dict(kick=False, hats=False, sub=False, clap=False, perc=False)),
-    ("groove-1",    16, 0.30, 0.50, 2, dict(clap=False, perc=True)),
-    ("build-1",     16, 0.52, 0.76, 3, dict(clap=True,  perc=True)),
+    ("intro",        4, 0.32, 0.42, 0, dict(kick=False, hats=False, sub=False, clap=False, perc=False)),
+    ("groove-1",    16, 0.42, 0.56, 2, dict(clap=False, perc=True)),
+    ("build-1",     16, 0.56, 0.78, 3, dict(clap=True,  perc=True)),
     ("climax",      20, 0.86, 1.00, 4, dict(clap=True,  perc=True)),
-    ("outro",        6, 0.50, 0.04, 1, dict(clap=False, perc=True)),
+    ("outro",        8, 0.58, 0.20, 1, dict(clap=False, perc=True)),
 ]
 
 # name -> (sections, natural duration in minutes when the form is asked for by name)
@@ -142,6 +161,108 @@ FORMS = {
     "extended": (_EXTENDED, 6.0),
     "long":     (_LONG, 9.0),
 }
+
+_NO_DRUMS = dict(kick=False, hats=False, clap=False, perc=False)
+_INTRO_FLAGS = dict(kick=False, hats=False, sub=False, clap=False, perc=False)
+
+# Other shapes for the same durations. Every nightly piece used to be the same seven
+# sections with the same energy curve — the album changed, the piece didn't. A
+# section's ROLE is its name up to the first dash (intro, pulse, groove, build,
+# breakdown, drop, climax, outro); placement code works from roles, so a variant can
+# peak early or skip the breakdown without special cases.
+VARIANTS = {
+    "sketch": {
+        "classic": _SKETCH,
+        "punch": [
+            ("intro",        4, 0.40, 0.48, 0, _INTRO_FLAGS),
+            ("drop-1",      16, 0.78, 0.88, 3, dict(clap=True, perc=True)),
+            ("breakdown-1",  8, 0.55, 0.25, 1, _NO_DRUMS),
+            ("climax",      20, 0.86, 1.00, 4, dict(clap=True, perc=True)),
+            ("outro",        6, 0.60, 0.25, 1, dict(clap=False, perc=True)),
+        ],
+    },
+    "single": {
+        "classic": _SINGLE,
+        "early-drop": [
+            ("intro",        4, 0.36, 0.46, 0, _INTRO_FLAGS),
+            ("drop-1",      16, 0.76, 0.86, 3, dict(clap=True, perc=True)),
+            ("breakdown-1", 10, 0.55, 0.22, 1, _NO_DRUMS),
+            ("groove-2",    14, 0.46, 0.60, 2, dict(clap=False, perc=True)),
+            ("build-1",     14, 0.60, 0.80, 3, dict(clap=True, perc=True)),
+            ("climax",      28, 0.86, 1.00, 4, dict(clap=True, perc=True)),
+            ("outro",       10, 0.62, 0.20, 2, dict(clap=False, perc=True)),
+        ],
+        "slow-burn": [      # no breakdown: one long climb that never lets go
+            ("intro",        6, 0.28, 0.40, 0, _INTRO_FLAGS),
+            ("groove-1",    26, 0.40, 0.56, 2, dict(clap=False, perc=True)),
+            ("build-1",     30, 0.56, 0.80, 3, dict(clap=True, perc=True)),
+            ("climax",      36, 0.86, 1.00, 4, dict(clap=True, perc=True)),
+            ("outro",       10, 0.62, 0.20, 2, dict(clap=False, perc=True)),
+        ],
+        "two-peaks": [
+            ("intro",        4, 0.34, 0.44, 0, _INTRO_FLAGS),
+            ("groove-1",    16, 0.42, 0.58, 2, dict(clap=False, perc=True)),
+            ("drop-1",      16, 0.74, 0.84, 3, dict(clap=True, perc=True)),
+            ("breakdown-1",  8, 0.52, 0.22, 1, _NO_DRUMS),
+            ("build-1",     12, 0.55, 0.80, 3, dict(clap=True, perc=True)),
+            ("climax",      28, 0.86, 1.00, 4, dict(clap=True, perc=True)),
+            ("outro",        8, 0.60, 0.20, 2, dict(clap=False, perc=True)),
+        ],
+    },
+    "extended": {
+        "classic": _EXTENDED,
+        "two-peaks": [
+            ("intro",        8, 0.30, 0.42, 0, _INTRO_FLAGS),
+            ("groove-1",    24, 0.42, 0.56, 2, dict(clap=False, perc=True)),
+            ("drop-1",      24, 0.72, 0.84, 3, dict(clap=True, perc=True)),
+            ("breakdown-1", 12, 0.55, 0.18, 1, _NO_DRUMS),
+            ("groove-2",    20, 0.46, 0.62, 2, dict(clap=False, perc=True)),
+            ("build-1",     20, 0.62, 0.84, 3, dict(clap=True, perc=True)),
+            ("climax",      32, 0.88, 1.00, 4, dict(clap=True, perc=True)),
+            ("outro",       12, 0.60, 0.15, 2, dict(clap=False, perc=True)),
+        ],
+        "slow-burn": [
+            ("intro",        8, 0.26, 0.38, 0, _INTRO_FLAGS),
+            ("groove-1",    32, 0.38, 0.52, 2, dict(clap=False, perc=True)),
+            ("build-1",     32, 0.52, 0.70, 3, dict(clap=True, perc=True)),
+            ("build-2",     28, 0.70, 0.86, 3, dict(clap=True, perc=True)),
+            ("climax",      40, 0.88, 1.00, 4, dict(clap=True, perc=True)),
+            ("outro",       12, 0.60, 0.15, 2, dict(clap=False, perc=True)),
+        ],
+    },
+    "long": {"classic": _LONG},
+}
+VARIANT_WEIGHTS = {"classic": 1.0, "early-drop": 1.0, "slow-burn": 0.8,
+                   "two-peaks": 1.0, "punch": 1.0}
+
+# How the piece opens. Each one has the album's drums or a groove audible from the
+# first downbeat. "drone" is the old opening, kept only on request.
+INTRO_STYLES = {
+    # name: (weight, intro bars, energy start, energy end)
+    "cold":    (1.0, 4, 0.48, 0.52),   # the album's drums alone, dry, full range
+    "kit":     (0.8, 8, 0.34, 0.46),   # synth kick + hats from bar 1, album joins
+    "filter":  (1.0, 8, 0.30, 0.46),   # album loop opening from a 500 Hz lowpass
+    "roll":    (0.8, 4, 0.44, 0.52),   # album loop, beat-repeat roll into the drop
+    "texture": (0.7, 8, 0.32, 0.42),   # the album's melodic stem with a radio-thin loop
+    "drone":   (0.0, 8, 0.03, 0.12),   # the old way: drone alone
+}
+
+# How the piece lands.
+ENDINGS = {
+    "fade":      0.6,    # kit peels away, then a fade
+    "button":    1.0,    # full to the end, one final hit on the downbeat
+    "echo-out":  1.0,    # the last beat thrown into a tempo-synced echo
+    "tape-stop": 0.6,    # the whole mix slows to a halt
+    "solo":      0.8,    # the synth drops out; the album's drums play alone to the end
+}
+
+
+def role(name):
+    return (name or "").split("-")[0]
+
+
+def form_variants(form):
+    return VARIANTS.get(form or "long", VARIANTS["long"])
 # Which form suits a given duration. Chosen in seconds, not bars, because what a
 # listener can follow is a function of time, not of bar count.
 FORM_THRESHOLDS = ((165.0, "sketch"), (290.0, "single"), (430.0, "extended"))
@@ -205,28 +326,40 @@ def choose_form(seconds):
     return "long"
 
 
-def form_sections(form):
+def form_sections(form, variant=None):
+    if variant and variant != "classic":
+        v = form_variants(form).get(variant)
+        if v:
+            return v
     return FORMS.get(form or "long", FORMS["long"])[0]
 
 
-def _section_bars(total_bars, form=None):
+def _section_bars(total_bars, form=None, variant=None):
     """Scale a form to the target length, keeping the total exact.
 
     Largest-remainder allocation with a 1-bar floor: a naive round-then-fix pushes
     the whole rounding error into one section, which goes negative as soon as the
     target is shorter than the template.
+
+    Allocation is in whole 4-bar PHRASES when the piece is long enough (the odd bars
+    go to the outro): at 73 bars the old per-bar allocation gave sections of 4, 5,
+    12, 14, 6, 21 and 10 bars, so most transitions landed off the phrase grid and
+    read as stumbles rather than changes.
     """
-    sections = form_sections(form)
+    sections = form_sections(form, variant)
     tmpl = [s[1] for s in sections]
     tmpl_total = sum(tmpl)
     if total_bars == tmpl_total:
         return list(tmpl)
-    raw = [t * total_bars / tmpl_total for t in tmpl]
+    n = len(tmpl)
+    unit = 4 if total_bars >= 8 * n else (2 if total_bars >= 4 * n else 1)
+    units, spare = divmod(total_bars, unit)
+    raw = [t * units / tmpl_total for t in tmpl]
     out = [max(1, int(math.floor(r))) for r in raw]
-    remaining = total_bars - sum(out)
+    remaining = units - sum(out)
     order = sorted(range(len(raw)), key=lambda i: -(raw[i] - math.floor(raw[i])))
     i = 0
-    while remaining > 0:                       # hand out spare bars, biggest fraction first
+    while remaining > 0:                       # hand out spare units, biggest fraction first
         out[order[i % len(order)]] += 1
         remaining -= 1
         i += 1
@@ -236,54 +369,153 @@ def _section_bars(total_bars, form=None):
             break
         out[j] -= 1
         remaining += 1
+    out = [u * unit for u in out]
+    out[-1] += spare
     return out
 
 
-def _build_bars(total_bars, form=None):
+def _fit_intro(alloc, sections, want):
+    """Give the intro exactly the length its style asks for, trading bars with the
+    next section (which keeps at least 4)."""
+    if not alloc or role(sections[0][0]) != "intro" or len(alloc) < 2 or not want:
+        return alloc
+    out = list(alloc)
+    delta = want - out[0]
+    if out[1] - delta < 4:
+        delta = out[1] - 4
+    out[0] += delta
+    out[1] -= delta
+    return out if out[0] >= 1 else list(alloc)
+
+
+def _build_bars(total_bars, form=None, variant=None, intro="drone", ending="fade"):
+    sections_t = form_sections(form, variant)
+    alloc = _section_bars(total_bars, form, variant)
+    style = INTRO_STYLES.get(intro, INTRO_STYLES["drone"])
+    alloc = _fit_intro(alloc, sections_t, style[1])
+    names = [s[0] for s in sections_t]
     bars, sections = [], []
     i = 0
-    for (name, _b, e0, e1, lanes, flags), nb in zip(form_sections(form),
-                                                    _section_bars(total_bars, form)):
+    for (name, _b, e0, e1, lanes, flags), nb in zip(sections_t, alloc):
+        r = role(name)
+        if r == "intro" and intro != "drone":
+            e0, e1 = style[2], style[3]
+        if r == "outro":
+            # a button / echo / tape-stop ending lands at full tilt, so the outro
+            # holds up rather than draining away
+            if ending in ("button", "tape-stop"):
+                e0, e1 = max(e0, 0.70), max(e1, 0.62)
+            elif ending == "echo-out":
+                e0, e1 = max(e0, 0.62), max(e1, 0.45)
         sections.append({"name": name, "start_bar": i, "bars": nb,
                          "energy_start": e0, "energy_end": e1, "lanes": lanes})
         for j in range(nb):
             frac = j / max(1, nb - 1)
             e = e0 + (e1 - e0) * frac
             f = dict(flags)
-            if name == "breakdown-1" and j >= nb - 4:
+            if r == "intro":
+                f.update(_intro_flags(intro, j, nb))
+            if r == "breakdown" and j >= nb - 4:
                 f["kick"] = True                 # kick creeps back before the drop
             if name == "pulse" and j < 4:
                 f["sub"] = False
-            if name == "groove-1" and "pulse" not in [x[0] for x in form_sections(form)] \
-                    and j < 2:
-                f["kick"] = True          # sketch form has no pulse: kick lands here
-            if name == "outro" and frac > 0.55:
-                f["kick"] = f["hats"] = False     # peel the drums off at the end
-            if name == "outro" and frac > 0.8:
-                f["sub"] = False
+            if name == "groove-1" and "pulse" not in names and j < 2:
+                f["kick"] = True          # no pulse section: the kick lands here
+            if r == "outro":
+                f.update(_outro_flags(ending, frac))
             bars.append(BarSpec(index=i, section=name, energy=round(e, 4), **f))
             i += 1
     return bars, sections
 
 
+def _intro_flags(style, j, nb):
+    """Which synth voices play in intro bar j (of nb) for this intro style."""
+    off = dict(kick=False, hats=False, sub=False, clap=False, perc=False)
+    half = j >= nb // 2
+    if style == "kit":
+        return dict(off, kick=True, hats=True, sub=half)
+    if style == "filter":
+        return dict(off, kick=True, sub=half)
+    if style == "roll":
+        return dict(off, kick=half, hats=half)
+    if style == "texture":
+        return dict(off, hats=half)
+    return off                                    # cold / drone: nothing synthesized
+
+
+def _outro_flags(ending, frac):
+    if ending in ("button", "tape-stop"):
+        return {}                                 # everything plays to the end
+    if ending == "echo-out":
+        return {"clap": False} if frac > 0.5 else {}
+    if ending == "solo":
+        # the synth thins out, then leaves the album's drums alone for the coda
+        return (dict(kick=False, hats=False, sub=False, clap=False, perc=False)
+                if frac > 0.6 else {"clap": False})
+    out = {}
+    if frac > 0.55:
+        out.update(kick=False, hats=False)        # peel the drums off at the end
+    if frac > 0.8:
+        out["sub"] = False
+    return out
+
+
+# roles that a riser/impact lifts into, with the riser length in bars
+_LIFTS = {"drop": 4, "climax": 4, "groove": 2, "build": 2}
+
+
 def _fx_events(sections, bars):
     """Risers into the big sections, impacts on their downbeats."""
     fx = []
-    by_name = {s["name"]: s for s in sections}
-    for name, riser_bars in (("groove-2", 4), ("build-2", 2), ("climax", 4)):
-        s = by_name.get(name)
-        if not s:
+    for k, s in enumerate(sections):
+        r, start = role(s["name"]), s["start_bar"]
+        if k == 0 or r not in _LIFTS:
             continue
-        start = s["start_bar"]
-        if start - riser_bars >= 0:
-            fx.append({"kind": "riser", "bar": start - riser_bars, "bars": riser_bars,
-                       "gain": 0.7 if name == "build-2" else 0.9})
-        fx.append({"kind": "impact", "bar": start, "gain": 0.9})
-    for name in ("groove-1", "outro"):
-        s = by_name.get(name)
-        if s:
+        prev = role(sections[k - 1]["name"])
+        if r in ("groove", "build") and prev not in ("breakdown", "intro"):
+            continue                       # only lift out of a breakdown or the intro
+        rb = _LIFTS[r]
+        if start - rb >= 0:
+            fx.append({"kind": "riser", "bar": start - rb, "bars": rb,
+                       "gain": 0.9 if r in ("drop", "climax") else 0.7})
+        fx.append({"kind": "impact", "bar": start,
+                   "gain": 0.9 if r in ("drop", "climax") else 0.6})
+    for s in sections:
+        if role(s["name"]) == "outro":
             fx.append({"kind": "impact", "bar": s["start_bar"], "gain": 0.6})
     return sorted(fx, key=lambda e: e["bar"])
+
+
+def _weighted(rng, table):
+    """Pick a key from {name: weight} (or {name: (weight, ...)})."""
+    names = sorted(table)
+    w = np.array([float(table[n][0] if isinstance(table[n], tuple) else table[n])
+                  for n in names])
+    if w.sum() <= 0:
+        return names[0]
+    return names[int(rng.choice(len(names), p=w / w.sum()))]
+
+
+def roll_shape(seed, form, intro=None, ending=None, variant=None):
+    """This run's variant, intro style and ending, from their own seeded stream.
+
+    A separate stream so these choices don't shift every loop pick (and so forcing
+    one of them, e.g. --intro cold, leaves the rest of a seed's piece intact).
+    """
+    rng = np.random.default_rng([int(seed), 101])
+    vs = form_variants(form)
+    v = variant or config.FORCE_VARIANT
+    if v not in vs:
+        v = _weighted(rng, {k: VARIANT_WEIGHTS.get(k, 1.0) for k in vs})
+    else:
+        _weighted(rng, {k: 1.0 for k in vs})      # keep the stream aligned
+    i = intro or config.FORCE_INTRO
+    rolled_i = _weighted(rng, INTRO_STYLES)
+    i = i if i in INTRO_STYLES else rolled_i
+    e = ending or config.FORCE_ENDING
+    rolled_e = _weighted(rng, ENDINGS)
+    e = e if e in ENDINGS else rolled_e
+    return v, i, e
 
 
 # ---------------------------------------------------------------- loop selection
@@ -307,6 +539,110 @@ def _targets(energy):
         "centroid": 900.0 + 5200.0 * energy,  # Hz
         "bars": 1.0 if energy < 0.5 else 2.0,
     }
+
+
+def loop_lpf_hz(energy):
+    """Loop lowpass for an energy level: ~4 kHz at rest, fully open by 0.7.
+
+    It used to start at 1.5 kHz and open only at the very top of the curve, so for
+    the first half of every piece the album's drums came through a resonant lowpass
+    at 2-5 kHz — measured, the loop bus's centroid sat at 290-370 Hz in the opening
+    sections of a Fela render. That is most of "the drums sound muddy". Dark,
+    filtered drums are now a deliberate moment (the filter intro, the sweep delight),
+    not the default state.
+    """
+    lo, hi = config.LOOP_LPF_MIN_HZ, config.LOOP_LPF_MAX_HZ
+    t = min(1.0, max(0.0, energy) / config.LOOP_LPF_OPEN_ENERGY)
+    return round(lo * ((hi / lo) ** t), 1)
+
+
+def loop_reverb_wet(energy):
+    """A little room when sparse, dry when busy — never a wash."""
+    return round(0.03 + (config.LOOP_REVERB_MAX - 0.03) * (1.0 - energy) ** 2, 3)
+
+
+LEAD_LANE = 80             # the featured loop (intro / coda) has a lane of its own
+
+
+def _pick_lead(loops, rng, avoid=()):
+    """The loop to feature on its own: the album's drums at their most themselves.
+
+    Favours loops that loop well, are a bar or two long, are busy enough to carry a
+    groove alone, are bright (cymbals and snares are what make a kit recognisable),
+    and came from a passage where the drums were prominent in the original mix.
+    """
+    pool = [l for l in loops if l["id"] not in avoid and l.get("out_bars", 1) >= 1.0]
+    pool = pool or [l for l in loops if l["id"] not in avoid] or list(loops)
+    if not pool:
+        return None
+
+    def score(l):
+        dens = min(8.0, l.get("onset_density") or 0.0) / 8.0
+        bright = math.log(max(400.0, l.get("centroid_hz") or 400.0) / 1500.0)
+        raw = l.get("dbfs_raw")
+        prom = 0.0 if raw is None else min(1.0, max(0.0, (raw + 40.0) / 25.0))
+        return (1.2 * l.get("loopability", 0.5) + 0.6 * dens + 0.25 * bright
+                + 0.3 * prom + float(rng.normal(0, 0.1)))
+    ranked = sorted(pool, key=lambda l: -score(l))
+    return ranked[int(rng.integers(0, min(6, len(ranked))))]
+
+
+def _lead_event(loop, bar, end_bar, energy, rng, **kw):
+    lb = max(0.25, loop["out_bars"])
+    span = max(lb, math.floor((end_bar - bar) / lb) * lb)
+    ev = dict(bar=bar, bars=span, lane=LEAD_LANE, loop_id=loop["id"],
+              track_no=loop["track_no"], track_name=loop["track_name"],
+              wav=loop["wav"], gain_db=0.0, lpf_hz=config.LOOP_LPF_MAX_HZ,
+              pan=0.0, reverb_wet=0.0, reverse=False, fade_beats=0.1,
+              energy=round(energy, 3), texture=loop.get("texture", ""), role="lead")
+    ev.update(kw)
+    return LoopEvent(**ev)
+
+
+# ---------------------------------------------------------------- fills
+
+FILL_KINDS = {       # name: weight at a section change
+    "roll": 1.0,           # last beat(s) of the loop bus beat-repeated
+    "snare-roll": 0.8,     # synth backbeat voice rolling in 16ths
+    "reverse": 0.5,        # last beat of the loop bus played backwards
+    "gate": 0.5,           # last half-bar chopped in 16ths
+    "kick-drop": 0.6,      # synth kick drops out for the last beat or two
+}
+
+
+def _plan_fills(sections, bars, rng, kit):
+    """Mark phrase ends. Dance music tells you where you are by what happens on the
+    last beat of every 8 bars; the old renders had nothing there at all, so a new
+    section simply arrived."""
+    fills = []
+    has_backbeat = bool(kit and kit.get("backbeat") != "none")
+    has_kick = bool(kit and kit.get("groove") != "none")
+    table = {k: w for k, w in FILL_KINDS.items()
+             if (k != "snare-roll" or has_backbeat) and (k != "kick-drop" or has_kick)}
+    for k, s in enumerate(sections):
+        r = role(s["name"])
+        start, end = s["start_bar"], s["start_bar"] + s["bars"]
+        nxt = role(sections[k + 1]["name"]) if k + 1 < len(sections) else None
+        # into a section change: almost always
+        if nxt and nxt not in ("outro", "breakdown") and r not in ("intro", "breakdown") \
+                and end - 1 >= 0 and rng.random() < 0.85:
+            kind = _weighted(rng, table)
+            beats = 2.0 if kind in ("roll", "snare-roll", "gate") and rng.random() < 0.5 \
+                else 1.0
+            if kind == "snare-roll":
+                beats = 4.0 if nxt in ("climax", "drop") else 2.0
+            fills.append({"bar": end - 1, "beat": 4.0 - beats, "beats": beats,
+                          "kind": kind})
+        # inside a section: smaller marks at 8-bar phrase ends
+        if r in ("intro", "breakdown", "outro"):
+            continue
+        for b in range(start + 7, end - 1, 8):
+            e = bars[b].energy
+            if rng.random() < 0.15 + 0.35 * e:
+                kind = _weighted(rng, {k: w for k, w in table.items()
+                                       if k != "snare-roll"})
+                fills.append({"bar": b, "beat": 3.0, "beats": 1.0, "kind": kind})
+    return sorted(fills, key=lambda f: (f["bar"], f["beat"]))
 
 
 def _score_loop(loop, tgt, usage, last_track, rng, mean_usage=0.0):
@@ -372,8 +708,10 @@ def _schedule_texture(plan, pool, events, rng, piece_key, piece_scale,
 
     Texture events join the same overlap bookkeeping as drum loops, so the
     no-two-loops-from-the-same-song rule covers them too.
+
+    Breakdowns always try to carry one, a few dB forward: with the synth drums out,
+    that is where the album's own horns and keys can be heard as themselves.
     """
-    import numpy as np
     if not pool or not config.TEXTURE_ENABLED:
         return []
     safe = []
@@ -386,15 +724,19 @@ def _schedule_texture(plan, pool, events, rng, piece_key, piece_scale,
 
     out, last_track = [], None
     for section in plan.sections:
-        if section["name"] == "intro":          # let the drone open alone
+        r = role(section["name"])
+        if r == "intro" and plan.intro != "texture":
             continue
+        feature = r in ("breakdown", "intro")
         bar, end = section["start_bar"], section["start_bar"] + section["bars"]
         while bar < end:
             e = plan.bars[min(bar, len(plan.bars) - 1)].energy
-            if rng.random() < 0.45:             # deliberately sparse
+            if not feature and rng.random() < 0.45:     # deliberately sparse
                 bar += 4
                 continue
             want = min(int(rng.choice([4, 8, 8, 16])), end - bar)
+            if feature:
+                want = end - bar                # hold the whole feature section
             if want < 2:
                 break
             if enforce_rule:
@@ -439,14 +781,16 @@ def _schedule_texture(plan, pool, events, rng, piece_key, piece_scale,
                                              config.TEXTURE_DELAY_BARS[1] + 1))
                 d_reps = int(max(3, min(24, round(tail_bars * BEATS_PER_BAR
                                                   / d_beats))))
+            lo = config.TEXTURE_LPF_MIN_HZ
             out.append(LoopEvent(
                 bar=bar, bars=span, lane=TEXTURE_LANE, loop_id=loop["id"],
                 delay_beats=d_beats, delay_repeats=d_reps,
                 track_no=loop["track_no"], track_name=loop["track_name"],
                 wav=loop["wav"], kind="texture", semitones=round(st, 2),
-                gain_db=round(-3.0 + float(rng.normal(0, 0.8)), 2),
+                gain_db=round(-3.0 + (config.TEXTURE_FEATURE_DB if feature else 0.0)
+                              + float(rng.normal(0, 0.8)), 2),
                 lpf_hz=round(min(config.TEXTURE_TOP_HZ,
-                                 700.0 * ((config.TEXTURE_TOP_HZ / 700.0) ** e)), 1),
+                                 lo * ((config.TEXTURE_TOP_HZ / lo) ** e)), 1),
                 pan=round(float(np.clip(rng.normal(0, 0.35), -0.65, 0.65)), 3),
                 reverb_wet=round(0.35 + 0.35 * (1.0 - e), 3),
                 reverse=bool(rng.random() < 0.25),
@@ -487,10 +831,10 @@ def _pick_loop(loops, tgt, blocked_tracks, usage, last_track, rng, last_loop_id=
 
 
 def build_plan(loops, key=None, key_scale=None, total_bars=None, seed=None,
-               chords=None, form=None, ideas=None, texture_pool=None):
+               chords=None, form=None, ideas=None, texture_pool=None,
+               variant=None, intro=None, ending=None):
     """Compose the full arrangement from a pool of retimed loops."""
-    import numpy as np
-    from . import fx
+    from . import fx, techno
     # resolved here, not as a default argument: the tempo (and so the bar count for
     # nine minutes) can be set at runtime by --bpm
     total_bars = config.TOTAL_BARS if total_bars is None else int(total_bars)
@@ -498,13 +842,26 @@ def build_plan(loops, key=None, key_scale=None, total_bars=None, seed=None,
     seed = int(seed if seed is not None else np.random.default_rng().integers(1, 10 ** 9))
     rng = np.random.default_rng(seed)
 
-    bars, sections = _build_bars(total_bars, form)
+    variant, intro, ending = roll_shape(seed, form, intro=intro, ending=ending,
+                                        variant=variant)
+    if not loops and intro in ("cold", "roll", "filter", "texture"):
+        intro = "kit"                       # nothing to feature: open on the kit
+    if not texture_pool and intro == "texture":
+        intro = "filter"
+    if not loops and ending == "solo":
+        ending = "button"
+    from . import loops as loopmod
+    kit = techno.kit_design(np.random.default_rng([seed, 202]),
+                            album_low_share=loopmod.pool_low_share(loops) if loops else None)
+
+    bars, sections = _build_bars(total_bars, form, variant, intro, ending)
     plan = Plan(total_bars=total_bars, bars=bars, sections=sections,
                 fx_events=_fx_events(sections, bars), key=key, key_scale=key_scale,
                 seed=seed, chords=config.CHORDS if chords is None else bool(chords),
-                delights=fx.roll_delights(rng, sections), form=form, ideas=ideas)
-    from . import techno
+                delights=fx.roll_delights(rng, sections), form=form, ideas=ideas,
+                variant=variant, intro=intro, ending=ending, kit=kit)
     plan.bass = techno.bass_design(rng, key_scale, chords=plan.chords)
+    plan.fills = _plan_fills(sections, bars, np.random.default_rng([seed, 303]), kit)
     if not loops:
         return plan
 
@@ -513,12 +870,55 @@ def build_plan(loops, key=None, key_scale=None, total_bars=None, seed=None,
     plan.same_song_rule = enforce_rule
     usage = {l["track_no"]: 0 for l in loops}
     events = []
+
+    # --- the featured loop: the album's own drums, alone or nearly so, opening the
+    # piece (and, for a solo ending, closing it). It keeps playing a few bars past the
+    # intro, so the kit lands UNDER the album rather than replacing it.
+    lrng = np.random.default_rng([seed, 404])
+    intro_s = sections[0] if role(sections[0]["name"]) == "intro" else None
+    if intro_s and intro in ("cold", "filter", "roll", "texture", "kit"):
+        lead = _pick_lead(loops, lrng)
+        if lead:
+            i_end = intro_s["start_bar"] + intro_s["bars"]
+            start = intro_s["start_bar"] + (intro_s["bars"] // 2 if intro == "kit" else 0)
+            nxt = sections[1] if len(sections) > 1 else None
+            carry = min(4, nxt["bars"] // 2) if nxt else 0
+            kw = {}
+            if intro == "filter":
+                kw = dict(sweep_from_hz=500.0)
+            elif intro == "texture":
+                kw = dict(band="radio", gain_db=-2.0)
+            e0 = bars[min(start, total_bars - 1)].energy
+            events.append(_lead_event(lead, start, i_end + carry, e0, lrng, **kw))
+            usage[lead["track_no"]] += 1
+            plan.lead = {"loop_id": lead["id"], "track_no": lead["track_no"],
+                         "track_name": lead["track_name"]}
+            if intro == "roll" and i_end >= 1:
+                # the intro's last two beats beat-repeat into the drop
+                plan.fills = [f for f in plan.fills if f["bar"] != i_end - 1]
+                plan.fills.append({"bar": i_end - 1, "beat": 2.0, "beats": 2.0,
+                                   "kind": "roll"})
+                plan.fills.sort(key=lambda f: (f["bar"], f["beat"]))
+    coda_start = None
+    if ending == "solo":
+        out_s = sections[-1]
+        coda_start = next((b.index for b in bars
+                           if b.section == out_s["name"] and not b.kick), None)
+        if coda_start is not None and coda_start < total_bars:
+            lead = _pick_lead(loops, lrng)
+            if lead:
+                events.append(_lead_event(lead, coda_start, total_bars,
+                                          bars[coda_start].energy, lrng))
+                usage[lead["track_no"]] += 1
+
     for section in sections:
         for lane in range(config.MAX_LAYERS):
             start = _lane_active_bar(section, lane)
             if start is None:
                 continue
             sec_end = section["start_bar"] + section["bars"]
+            if coda_start is not None and section is sections[-1]:
+                sec_end = min(sec_end, coda_start)   # the coda belongs to the lead
             bar = start
             last_track, last_loop_id = None, None
             while bar < sec_end:
@@ -582,19 +982,17 @@ def build_plan(loops, key=None, key_scale=None, total_bars=None, seed=None,
                     # macro envelope from the same curve, so events can't stack up
                     # into a double-counted, lumpy build.
                     gain_db=round(-4.0 - deep + float(rng.normal(0, 0.8)), 2),
-                    lpf_hz=round(config.LOOP_LPF_MIN_HZ *
-                                 ((config.LOOP_LPF_MAX_HZ / config.LOOP_LPF_MIN_HZ)
-                                  ** min(1.0, e * 1.05)), 1),
+                    lpf_hz=loop_lpf_hz(e),
                     pan=round(float(np.clip((0.0 if lane == 0 else
                                              (-1) ** lane * (0.18 + 0.12 * lane))
                                             + rng.normal(0, 0.05), -0.6, 0.6)), 3),
                     # was 0.06 + 0.44*(1-e), i.e. 37% wet at mid energy — smeared
                     # through the whole first half of every piece
-                    reverb_wet=round(0.04 + 0.26 * (1.0 - e) ** 1.5, 3),
-                    reverse=bool(e < 0.3 and rng.random() < 0.22),
+                    reverb_wet=loop_reverb_wet(e),
+                    reverse=bool(e < 0.35 and rng.random() < 0.22),
                     # 1-2 beats was a half to a full SECOND of fade on every
                     # event — each loop was ramped in rather than struck
-                    fade_beats=0.25 if e > 0.4 else 0.75,
+                    fade_beats=0.25 if e > 0.4 else 0.5,
                     energy=round(e, 3), texture=loop["texture"])
                 events.append(ev)
                 usage[loop["track_no"]] += 1
@@ -666,6 +1064,21 @@ def report(plan, meta=None):
                      f"drive {b['drive']:g}, lpf {b['lpf_hz']:g} Hz"
                      + (f", glide {b['glide_ms']:g}ms" if b['glide_ms'] else "")
                      + (", octave up" if b['octave'] == 0 else ""))
+    lines.append(f"shape: {plan.form}/{plan.variant}   intro {plan.intro}"
+                 + (f" (featuring {plan.lead['track_name'][:30]})" if plan.lead else "")
+                 + f"   ending {plan.ending}")
+    if plan.kit:
+        k = plan.kit
+        lines.append(f"kit: {k['groove']} groove, {k['hats']} hats, "
+                     f"{k['backbeat']} backbeat, swing {k['swing']:g}, "
+                     f"kick {k['kick']['f_start']:g}->{k['kick']['f_end']:g} Hz "
+                     f"decay {k['kick']['amp_tau'] * 1000:.0f} ms, "
+                     f"bed {k['bed_db']:+g} dB")
+    if plan.fills:
+        from collections import Counter
+        c = Counter(f["kind"] for f in plan.fills)
+        lines.append(f"fills: {len(plan.fills)} ("
+                     + ", ".join(f"{n} {k}" for k, n in sorted(c.items())) + ")")
     if plan.delights:
         lines.append("delights: " + ", ".join(
             f"{d['name']}@{d['bar']}" for d in plan.delights))
@@ -715,6 +1128,8 @@ def plan_to_json(plan):
          "chords": plan.chords, "delights": plan.delights,
          "same_song_rule": plan.same_song_rule,
          "form": plan.form, "ideas": plan.ideas, "bass": plan.bass,
+         "variant": plan.variant, "intro": plan.intro, "ending": plan.ending,
+         "kit": plan.kit, "fills": plan.fills, "lead": plan.lead,
          "sections": plan.sections, "fx_events": plan.fx_events,
          "bars": [asdict(b) for b in plan.bars],
          "loop_events": [asdict(e) for e in plan.loop_events]}

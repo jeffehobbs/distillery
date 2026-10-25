@@ -68,6 +68,11 @@ def _apply_overrides(args):
     if getattr(args, "drone_db", None) is not None:
         config.DRONE_LEVEL_DB = float(args.drone_db)
         print(f"  drone level: {config.DRONE_LEVEL_DB:+.1f} dB")
+    for knob in ("variant", "intro", "ending", "groove"):
+        val = getattr(args, knob, None)
+        if val:
+            setattr(config, f"FORCE_{knob.upper()}", val)
+            print(f"  {knob}: {val} (forced)")
     parallel.set_override(getattr(args, "workers", None))
     print(f"  hardware: {parallel.describe()}")
     bpm = getattr(args, "bpm", None)
@@ -483,6 +488,21 @@ def cmd_list(args):
     return 0
 
 
+def _shape_args(p):
+    """Force one of the per-run shape choices instead of rolling it from the seed."""
+    from . import arrange as _a, techno as _t
+    p.add_argument("--variant", choices=sorted({v for f in _a.VARIANTS.values()
+                                                for v in f}),
+                   help="form variant (default: rolled from the seed)")
+    p.add_argument("--intro", choices=sorted(_a.INTRO_STYLES),
+                   help="how the piece opens (default: rolled from the seed)")
+    p.add_argument("--ending", choices=sorted(_a.ENDINGS),
+                   help="how the piece lands (default: rolled from the seed)")
+    p.add_argument("--groove", choices=sorted(_t.GROOVES),
+                   help="synth kick pattern; 'none' leaves the album's drums alone "
+                        "(default: rolled from the seed)")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="distillery",
                                 description="Remix a whole album into one 9-minute "
@@ -546,6 +566,7 @@ def main(argv=None):
     r.add_argument("--force-analyze", action="store_true")
     r.add_argument("--force-stems", action="store_true")
     r.add_argument("--force-loops", action="store_true")
+    _shape_args(r)
     r.set_defaults(func=cmd_remix)
 
     a = sub.add_parser("rearrange", help="new arrangement from a cached loop pool")
@@ -565,6 +586,7 @@ def main(argv=None):
     a.add_argument("--drone-db", type=float, default=None)
     a.add_argument("--workers", type=int, default=None)
     a.add_argument("--dry-run", action="store_true", help="print the plan, render nothing")
+    _shape_args(a)
     a.set_defaults(func=cmd_arrange_only)
 
     b = sub.add_parser("bed", help="render the synthesized bed alone")
@@ -578,6 +600,7 @@ def main(argv=None):
     b.add_argument("--chords", action="store_true")
     b.add_argument("--drone-db", type=float, default=None)
     b.add_argument("--workers", type=int, default=None)
+    _shape_args(b)
     b.set_defaults(func=cmd_bed)
 
     f = sub.add_parser("find", help="search the local collection for an album")
@@ -609,6 +632,7 @@ def main(argv=None):
     n.add_argument("--drone-db", type=float, default=None)
     n.add_argument("--texture-db", type=float, default=None)
     n.add_argument("--loops-db", type=float, default=None)
+    _shape_args(n)
     n.set_defaults(func=cmd_nightly)
 
     po = sub.add_parser("post", help="render a video for a render and post it")
