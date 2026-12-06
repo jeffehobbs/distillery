@@ -572,6 +572,61 @@ def duck_low(a, onsets_s, split_hz=180.0, low_db=8.0, high_db=1.0, attack_ms=6.0
     return (low * gl[:, None] + high * gh[:, None]).astype(np.float32)
 
 
+def clip_peaks(a, ceiling_db=-1.0, knee_db=3.0, oversample=4):
+    """Soft-clip only the peaks: untouched below ceiling-knee, tanh into the ceiling.
+
+    For drums this keeps more punch than a limiter at the same peak reduction: a
+    limiter turns the whole hit and its tail down for ~its release time, while a
+    clipper only rounds the few samples at the very top, leaving the attack envelope
+    alone. Oversampled so the rounding doesn't alias.
+    """
+    from scipy.signal import resample_poly
+    a = to_stereo(a)
+    t, c = db2lin(ceiling_db - knee_db), db2lin(ceiling_db)
+    if peak_dbfs(a) <= ceiling_db - knee_db:
+        return a
+    up = resample_poly(a, oversample, 1, axis=0)
+    mag = np.abs(up)
+    over = mag > t
+    up[over] = np.sign(up[over]) * (t + (c - t) * np.tanh((mag[over] - t) / (c - t)))
+    out = resample_poly(up, 1, oversample, axis=0)[:a.shape[0]]
+    return out.astype(np.float32)
+
+
+def kick_onsets(a, sr=SR, lo=40.0, hi=110.0, min_gap_s=0.2, rel=0.45, lead_ms=3.0):
+    """Times (s) of the kicks in a drum signal: where the 40-110 Hz envelope jumps.
+
+    Fast-minus-slow envelope (the transient shaper's detector) on the low band. A hit
+    counts only if both its jump and its low-band level reach `rel` of the strongest
+    within ~1.5 s either side: a global threshold over a whole piece also caught snare
+    bodies, ghost notes and bass bleed (measured: ~3 "kicks" a beat on Dummy). Times
+    are returned `lead_ms` early, so a duck keyed from them is already moving when
+    the hit lands.
+    """
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+    from scipy.signal import find_peaks
+    a = to_stereo(a)
+    if a.shape[0] < sr // 4:
+        return np.array([])
+    band = lpf(hpf(a, lo, sr, order=2), hi, sr, order=4)
+    env = np.abs(mono(band)).astype(np.float32)
+    fast = uniform_filter1d(env, size=int(0.005 * sr), mode="nearest")
+    slow = uniform_filter1d(env, size=int(0.100 * sr), mode="nearest")
+    onset = np.maximum(0.0, fast - slow)
+    if not np.any(onset > 1e-6):
+        return np.array([])
+    peaks, _ = find_peaks(onset, distance=int(min_gap_s * sr))
+    if peaks.size == 0:
+        return np.array([])
+    win = int(3.0 * sr) | 1
+    on_max = maximum_filter1d(onset, size=win, mode="nearest")
+    lvl_max = maximum_filter1d(fast, size=win, mode="nearest")
+    floor = 0.02 * float(fast.max())
+    keep = ((onset[peaks] >= rel * on_max[peaks]) & (fast[peaks] >= rel * lvl_max[peaks])
+            & (fast[peaks] > floor))
+    return np.maximum(0.0, peaks[keep] / float(sr) - lead_ms / 1000.0)
+
+
 def echo(a, delay_s, repeats=6, decay_db=-4.5, lp_start=6000.0, lp_factor=0.86,
          pan_amount=0.35, sr=SR, dry=True):
     """Ping-ponged, progressively lowpassed echo tail (dub throw).

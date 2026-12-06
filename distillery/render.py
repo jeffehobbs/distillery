@@ -107,6 +107,56 @@ def _render_texture_event(ev, cache):
     return x
 
 
+# Per-stem high-pass for the source style: only rumble comes off; these are the
+# album's own parts at their own balance.
+STEM_HPF_HZ = {"drums": 30.0, "bass": 25.0, "other": 40.0, "vocals": 70.0}
+
+
+def _render_stem_event(ev, cache):
+    """One stem of a segment (source style): the song's own part, kept as it is."""
+    clip = _loop_audio(ev.wav, cache,
+                       max_crest_db=config.LOOP_MAX_CREST_DB if ev.stem == "drums" else None)
+    n = int(round(ev.bars * config.SEC_PER_BAR * SR))
+    x = audio.tile_to(clip, n)
+    if getattr(ev, "sweep_from_hz", 0.0):
+        x = fx.sweep(x, ev.sweep_from_hz, ev.lpf_hz, SR, resonance=0.2)
+    elif ev.lpf_hz < 17000:
+        x = audio.lpf(x, ev.lpf_hz, SR, order=2)
+    x = audio.hpf(x, STEM_HPF_HZ.get(ev.stem, 30.0), SR, order=2)
+    if abs(ev.pan) > 1e-3:
+        x = audio.pan(x, ev.pan)
+    x = audio.gain_db(x, ev.gain_db)
+    fade_s = ev.fade_beats * config.SEC_PER_BEAT
+    return audio.fade(x, in_s=min(0.006, fade_s), out_s=fade_s, sr=SR, shape="sqrt")
+
+
+def album_tonal_target(plan, max_seconds=90.0, sr=SR):
+    """The octave balance of the album itself, from the segments this plan uses.
+
+    Each segment's stems are summed back into the original mix and measured; the
+    source-style master is pulled toward THAT, rather than toward a dance-music
+    reference that would make every album come out the same shape.
+    """
+    groups = {}
+    for ev in plan.loop_events:
+        if getattr(ev, "kind", "") == "stem" and ev.group:
+            groups.setdefault(ev.group, {})[ev.stem] = ev.wav
+    chunks, total = [], 0
+    for g in sorted(groups):
+        try:
+            mix = sum(audio.read(w) for w in groups[g].values())
+        except Exception:                  # noqa: BLE001 - a missing file costs one sample
+            continue
+        chunks.append(mix)
+        total += mix.shape[0]
+        if total > max_seconds * sr:
+            break
+    if not chunks:
+        return None
+    prof = audio.octave_profile(np.vstack(chunks), sr)
+    return {c: float(v) for c, v in zip(audio.OCTAVES, prof)}
+
+
 def _render_event(ev, cache, full_range=False):
     """Turn one LoopEvent into a stereo clip ready to be mixed in.
 
@@ -115,6 +165,8 @@ def _render_event(ev, cache, full_range=False):
     """
     if getattr(ev, "kind", "drum") == "texture":
         return _render_texture_event(ev, cache)
+    if getattr(ev, "kind", "drum") == "stem":
+        return _render_stem_event(ev, cache)
     clip = _loop_audio(ev.wav, cache, max_crest_db=config.LOOP_MAX_CREST_DB)
     if ev.reverse:
         clip = clip[::-1].copy()
@@ -241,11 +293,18 @@ def render(plan, meta=None, verbose=True, return_stems=False):
     tail_n = int(6.0 * SR)
 
     t0 = time.time()
-    if verbose:
-        print(f"  synthesizing ambient techno bed "
-              f"({'chords' if plan.chords else 'drone, no chords'}) ...", flush=True)
-    bed, kick_times, atmos = techno.render_bed(plan, plan.key, plan.key_scale, rng,
-                                              chords=plan.chords, bass=plan.bass)
+    source = getattr(plan, "style", "techno") == "source"
+    if source:
+        # nothing synthesized: the album is the whole piece
+        bed = np.zeros((total_n + tail_n, 2), np.float32)
+        atmos = np.zeros((total_n + tail_n, 2), np.float32)
+        kick_times = []
+    else:
+        if verbose:
+            print(f"  synthesizing ambient techno bed "
+                  f"({'chords' if plan.chords else 'drone, no chords'}) ...", flush=True)
+        bed, kick_times, atmos = techno.render_bed(plan, plan.key, plan.key_scale, rng,
+                                                  chords=plan.chords, bass=plan.bass)
     bed = audio.pad_to(bed, total_n + tail_n)
     atmos = audio.pad_to(atmos, total_n + tail_n)
     t_bed = time.time() - t0
@@ -261,12 +320,19 @@ def render(plan, meta=None, verbose=True, return_stems=False):
               f"({workers} worker{'s' if workers != 1 else ''}) ...", flush=True)
     loop_bus = np.zeros((total_n + tail_n, 2), np.float32)
     texture_bus = np.zeros((total_n + tail_n, 2), np.float32)
+    music_bus = np.zeros((total_n + tail_n, 2), np.float32)   # source: pitched stems
     cache = {}
     done = 0
     full_range = not kick_times              # no synth kick: keep the album's lows
     for ev, clip in parallel.imap_ordered(lambda e: _render_event(e, cache, full_range),
                                           plan.loop_events, workers):
-        bus = texture_bus if getattr(ev, "kind", "drum") == "texture" else loop_bus
+        kind = getattr(ev, "kind", "drum")
+        if kind == "texture":
+            bus = texture_bus
+        elif kind == "stem" and ev.stem != "drums":
+            bus = music_bus
+        else:
+            bus = loop_bus
         audio.mix_at(bus, clip, ev.bar * config.SEC_PER_BAR * SR)
         done += 1
         if verbose and done % 40 == 0:
@@ -276,20 +342,44 @@ def render(plan, meta=None, verbose=True, return_stems=False):
     _apply_fills(plan, loop_bus)
     # sidechain the borrowed drums against the synth kick — low band only, so the
     # album's hats and snares don't pump
-    loop_bus = audio.duck_low(loop_bus, kick_times, split_hz=config.LOOP_DUCK_SPLIT_HZ,
-                              low_db=config.LOOP_DUCK_LOW_DB,
-                              high_db=config.LOOP_DUCK_HIGH_DB,
-                              release_ms=config.LOOP_DUCK_RELEASE_MS, sr=SR)
+    if len(kick_times):
+        loop_bus = audio.duck_low(loop_bus, kick_times,
+                                  split_hz=config.LOOP_DUCK_SPLIT_HZ,
+                                  low_db=config.LOOP_DUCK_LOW_DB,
+                                  high_db=config.LOOP_DUCK_HIGH_DB,
+                                  release_ms=config.LOOP_DUCK_RELEASE_MS, sr=SR)
     loop_bus = audio.peaking(loop_bus, config.LOOP_DEMUD_HZ, config.LOOP_DEMUD_DB,
                              q=0.8, sr=SR)
     loop_bus = audio.high_shelf(loop_bus, config.LOOP_AIR_HZ, config.LOOP_AIR_DB)
     # attack enhancement before the soft clip, and a gentler clip: tanh at 1.15 was
     # rounding off the very transients we want to hear
-    loop_bus = audio.transient_shape(loop_bus, amount=config.LOOP_TRANSIENT, sr=SR)
-    loop_bus = fx.parallel_compress(loop_bus, config.LOOP_PARALLEL, SR)
+    if source:
+        f_hz, g_db = config.SOURCE_DRUM_LOW_SHELF
+        loop_bus = audio.low_shelf(loop_bus, f_hz, g_db, SR)
+    loop_bus = audio.transient_shape(
+        loop_bus, amount=config.SOURCE_LOOP_TRANSIENT if source else config.LOOP_TRANSIENT,
+        sr=SR)
+    loop_bus = fx.parallel_compress(
+        loop_bus, config.SOURCE_LOOP_PARALLEL if source else config.LOOP_PARALLEL, SR)
     loop_bus = audio.soft_clip(loop_bus, drive=1.05) * 0.90
     # the build: one smooth energy-derived envelope across the whole loop bus
-    loop_bus *= macro_envelope(plan, loop_bus.shape[0])[:, None]
+    macro_db = config.SOURCE_MACRO_RANGE_DB if source else LOOP_MACRO_RANGE_DB
+    env = macro_envelope(plan, loop_bus.shape[0], range_db=macro_db)[:, None]
+    loop_bus *= env
+    if source:
+        # the album's own kicks carve room in the bass for themselves
+        kicks = audio.kick_onsets(loop_bus[:total_n], SR)
+        if len(kicks) and config.SOURCE_KICK_DUCK_DB > 0:
+            music_bus = audio.duck_low(music_bus, kicks,
+                                       split_hz=config.SOURCE_KICK_DUCK_SPLIT_HZ,
+                                       low_db=config.SOURCE_KICK_DUCK_DB,
+                                       high_db=config.SOURCE_KICK_DUCK_HIGH_DB,
+                                       attack_ms=4.0,
+                                       release_ms=config.SOURCE_KICK_DUCK_RELEASE_MS,
+                                       sr=SR)
+        f_hz, g_db = config.SOURCE_MUSIC_DEMUD
+        music_bus = audio.peaking(music_bus, f_hz, g_db, q=0.9, sr=SR)
+        music_bus *= env
 
     n_tex = sum(1 for e in plan.loop_events if getattr(e, "kind", "drum") == "texture")
     if n_tex:
@@ -304,8 +394,9 @@ def render(plan, meta=None, verbose=True, return_stems=False):
     if plan.delights and fx.available():
         for d in plan.delights:
             try:
-                fx_log.append(fx.apply_delight(d, loop_bus, atmos, SR,
-                                               texture_bus=texture_bus, bed_bus=bed))
+                fx_log.append(fx.apply_delight(
+                    d, loop_bus, atmos, SR,
+                    texture_bus=music_bus if source else texture_bus, bed_bus=bed))
             except Exception as e:        # noqa: BLE001 - never lose a mix to an fx
                 fx_log.append(f"!! {d.get('name')}: {type(e).__name__}: {e}")
         if verbose:
@@ -316,13 +407,26 @@ def render(plan, meta=None, verbose=True, return_stems=False):
     if verbose:
         print("  mixing master ...", flush=True)
     # each bus's ACTUAL contribution, so what we measure is what is in the mix
+    loop_level = 0.0 if source else config.LOOP_LEVEL_DB
     contrib = {"bed": bed,
                "atmos": audio.gain_db(atmos, 0.0),
-               "loops": audio.gain_db(loop_bus, config.LOOP_LEVEL_DB),
+               "loops": audio.gain_db(loop_bus, loop_level),
                "texture": texture_bus}
-    pre = contrib["bed"] + contrib["atmos"] + contrib["loops"] + contrib["texture"]
+    if source:
+        contrib["music"] = music_bus
+    pre = sum(contrib.values())
     tonal = None
-    if config.MASTER_TONAL_STRENGTH > 0:
+    album_target = album_tonal_target(plan) if source else None
+    if album_target:
+        album_target = {c: v + config.SOURCE_TONAL_TILT.get(c, 0.0)
+                        for c, v in album_target.items()}
+    if source and album_target and config.SOURCE_TONAL_STRENGTH > 0:
+        pre, tonal = audio.tonal_match(pre, album_target,
+                                       strength=config.SOURCE_TONAL_STRENGTH, sr=SR,
+                                       analyse=pre[:total_n])
+    elif source:
+        pass                     # no album measurement: leave the album's tone alone
+    elif config.MASTER_TONAL_STRENGTH > 0:
         # adaptive: pull this mix part of the way toward a target balance, measured
         # on the body of the piece (not the ring-out tail)
         pre, tonal = audio.tonal_match(pre, config.TONAL_TARGET,
@@ -332,8 +436,7 @@ def render(plan, meta=None, verbose=True, return_stems=False):
         # the old fixed tilt
         pre = audio.high_shelf(pre, config.MASTER_TILT_HIGH_HZ, config.MASTER_TILT_HIGH_DB)
         pre = audio.low_shelf(pre, config.MASTER_TILT_LOW_HZ, config.MASTER_TILT_LOW_DB)
-    pre = _apply_ending(plan, pre, total_n,
-                        audio.gain_db(loop_bus, config.LOOP_LEVEL_DB), SR)
+    pre = _apply_ending(plan, pre, total_n, audio.gain_db(loop_bus, loop_level), SR)
 
     # Loudness, not peak: gain the whole mix to MASTER_LUFS into a true-peak
     # limiter, but never let the limiter take more than MASTER_MAX_GR_DB off the
@@ -349,15 +452,22 @@ def render(plan, meta=None, verbose=True, return_stems=False):
     body = pre[:total_n]
     lufs_pre = audio.lufs(body)
     tp_pre = audio.true_peak_dbfs(body)
-    max_gain = ceiling + config.MASTER_MAX_GR_DB - tp_pre
+    max_gain = ceiling + (config.SOURCE_MAX_GR_DB if source
+                          else config.MASTER_MAX_GR_DB) - tp_pre
     gain = min(config.MASTER_LUFS - lufs_pre, max_gain)
-    master = audio.limiter(audio.gain_db(pre, gain), ceiling_db=ceiling)
+
+    def _peak_stage(x):
+        if source:      # clip the tops first, so the limiter only does the last bit
+            x = audio.clip_peaks(x, ceiling + config.SOURCE_LIMIT_SHARE_DB,
+                                 knee_db=config.SOURCE_CLIP_KNEE_DB)
+        return audio.limiter(x, ceiling_db=ceiling)
+    master = _peak_stage(audio.gain_db(pre, gain))
     # limiting itself costs loudness (~1 dB at 4-5 dB of peak reduction), so measure
     # what came out and correct once, still inside the GR cap
     short = config.MASTER_LUFS - audio.lufs(master[:total_n])
     if short > 0.3 and gain < max_gain - 0.05:
         gain = min(gain + short, max_gain)
-        master = audio.limiter(audio.gain_db(pre, gain), ceiling_db=ceiling)
+        master = _peak_stage(audio.gain_db(pre, gain))
     gr_db = round(max(0.0, tp_pre + gain - audio.true_peak_dbfs(master)), 2)
     tp = audio.true_peak_dbfs(master)
     if tp > ceiling:                     # resampler ringing can leave a hair over
@@ -371,6 +481,7 @@ def render(plan, meta=None, verbose=True, return_stems=False):
         "lufs": round(audio.lufs(master), 2),
         "true_peak_dbtp": round(audio.true_peak_dbfs(master), 2),
         "tonal_eq_db": tonal,
+        "style": "source" if source else "techno",
         "variant": getattr(plan, "variant", None),
         "intro": getattr(plan, "intro", None),
         "ending": getattr(plan, "ending", None),

@@ -285,7 +285,7 @@ def pool_low_share(pool, sample=40):
     return float(np.median(vals)) if vals else None
 
 
-def choose_target_bpm(track_bpms, candidates=None):
+def choose_target_bpm(track_bpms, candidates=None, prefer=None):
     """Pick the target tempo that needs the least resampling for this album.
 
     Retiming is plain resampling, so every tempo move is also a pitch move. Cost is
@@ -314,8 +314,12 @@ def choose_target_bpm(track_bpms, candidates=None):
         # is what stops any single track getting mangled.
         # rounded to 2 dp so genuinely close tempos count as tied and the
         # brighter-direction preference gets to decide
+        # Last tie-break: nearest 120 (techno), or nearest the album's own tempo when
+        # `prefer` is given. Half- and double-time targets cost the same, so without
+        # this a trip-hop record at ~76 BPM gets labelled and laid out at 151.
+        near = abs(math.log2(t / prefer)) if prefer else abs(t - 120.0)
         key = (round(max(shifts), 2), round(sum(shifts) / len(shifts), 2),
-               -signed, abs(t - 120.0))
+               -signed, round(near, 4))
         if best_key is None or key < best_key:
             best, best_key = float(t), key
     return best
@@ -474,6 +478,7 @@ def extract_track_loops(track, slug, bar_sizes=config.LOOP_BAR_SIZES,
             made.append({
                 "id": f"{slug}:{name}", "track_no": track["track_no"],
                 "cut": config.LOOP_CUT_VERSION,
+                "cut_sizes": [float(b) for b in bar_sizes],
                 "kind": kind, "stem": stem,
                 "loop_key": lkey, "loop_scale": lscale,
                 "loop_key_strength": round(lstrength, 4),
@@ -501,7 +506,7 @@ def extract_track_loops(track, slug, bar_sizes=config.LOOP_BAR_SIZES,
     return made
 
 
-def _extract_parallel(tracks, slug, kw, label="loop"):
+def _extract_parallel(tracks, slug, kw, label="loop", module="distillery.loops"):
     """Cut loops for several tracks at once, one subprocess per track.
 
     Subprocesses rather than a process pool: Essentia can SIGSEGV on bad audio, and
@@ -528,7 +533,7 @@ def _extract_parallel(tracks, slug, kw, label="loop"):
             job.write_text(json.dumps({"track": track, "slug": slug, "kw": kw,
                                        "out": str(out),
                                        "target_bpm": config.TARGET_BPM}))
-            proc = parallel.run_subprocess(["-m", "distillery.loops", str(job)])
+            proc = parallel.run_subprocess(["-m", module, str(job)])
             if proc.returncode != 0 or not out.exists():
                 why = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["no output"]
                 kind = "segfault" if proc.returncode and proc.returncode < 0 else "failed"
@@ -614,6 +619,14 @@ def extract_album_loops(tracks, slug, force=False, **kw):
     stale |= old
     if stale:
         cached = [l for l in cached if l["track_no"] not in stale]
+    # ...and cut at the bar sizes this run wants (the source style cuts longer loops
+    # than the techno style; a pool cut for one is recut, not silently reused)
+    sizes = tuple(float(b) for b in kw.get("bar_sizes", config.LOOP_BAR_SIZES))
+    wrong = {l["track_no"] for l in cached
+             if tuple(l.get("cut_sizes") or (0.5, 1.0, 2.0)) != sizes}
+    if wrong - stale:
+        print(f"  {len(wrong - stale)} track(s) were cut at other loop sizes — recutting")
+        cached = [l for l in cached if l["track_no"] not in wrong]
     have = {l["track_no"] for l in cached}
     todo = [t for t in tracks if t["track_no"] not in have]
     if cached:

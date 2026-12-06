@@ -48,7 +48,7 @@ def separate(path, out_dir, model=config.DEMUCS_MODEL, want=None, force=False):
     paths = {}
     for name, tensor in stems.items():
         if name not in want:
-            continue                      # skip writing ~40MB of unused bass/vocals
+            continue                      # skip writing stems nobody asked for
         p = out_dir / f"{name}.wav"
         save_audio(tensor, str(p), samplerate=sep.samplerate)
         paths[name] = p
@@ -80,9 +80,8 @@ def drum_stems(tracks, slug, force=False, want=None):
         if "drums" not in paths:
             print(f"  ! {t['name']}: no drums stem produced")
             continue
-        t["drums_path"] = str(paths["drums"])
-        if "other" in paths:
-            t["other_path"] = str(paths["other"])
+        for name, path in paths.items():
+            t[f"{name}_path"] = str(path)
         ok.append(t)
         print(f"  ✓ {t['name']}: " + ", ".join(sorted(paths)) + " stems")
     return ok

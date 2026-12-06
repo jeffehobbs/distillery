@@ -1,16 +1,13 @@
 # distillery
 
-**Distills a whole album into one ambient techno track.**
+**Distills a whole album into one track, made out of the album itself.**
 
-Point it at an album. It analyzes every song with Essentia, isolates each song's
-drum track with Demucs, cuts those drums into many small beat-aligned loops, retimes
-them all to one tempo, and lays them over a **fully synthesized** ambient techno bed
-— arranged as a single long build, with pedalboard effects.
-
-Nothing in the bed is sampled: the kick, bass, hats, clap, drone and noise wash are
-all generated from oscillators and filtered noise, tuned to the album's own key. The
-only recorded audio in the output is the album's drums, and optionally its melodic
-"other" stem used as texture.
+Point it at an album. It analyzes every song with Essentia, separates each song into
+drums, bass, instruments and vocals with Demucs, and rebuilds the record as one
+continuous piece: songs from the album in their own running order, each played back
+from time-aligned slices of its own stems — taken apart and put back together, drums
+alone, drums and bass, the whole song, the melodic part with the drums out — with
+other songs' drums layered on top. Nothing is synthesized.
 
 ```bash
 ./run.sh remix --local ~/Music/SomeAlbum --mp3
@@ -19,18 +16,79 @@ only recorded audio in the output is the album's drums, and optionally its melod
 Output lands in `data/output/` as `distillery_<slug>_<timestamp>.wav`, alongside a
 `.txt` report and a `.plan.json` describing every decision the arranger made.
 
-Each run derives its own **tempo**, **length**, **form**, **bassline** and **effects**
-from the material and the seed, so two runs of the same album are different pieces —
-and a given seed reproduces its render exactly.
+Each run derives its own **tempo**, **running order**, **section scripts**, **intro**
+and **ending** from the material and the seed, so two runs of the same album are
+different pieces — and a given seed reproduces its render exactly.
 
 ```
-distillery — Miles Davis — On The Corner (Remaster)
-160 bars @ 128 BPM = 5:00 (300.0s)   form 'extended' (9 sections)   18 distinct ideas
-key G major   drone (no chords)   seed 73
-bass: walk pattern, degrees [0, 7, 12], drive 1.39, lpf 294 Hz, glide 12ms
-delights: phaser-drift@32, drum-crush@220, dub-echo@110
-same-song rule: enforced
+distillery — Portishead — Dummy
+53 bars @ 75.5 BPM = 2:48 (168.5s)   form 'source' (5 sections)   seed 11
+style: source (the album itself, no synthesized bed)   intro cold   ending tape-stop
+running order:
+  song-1   bars   0-7    e 0.68  01_Mysterons         strip       [drums full]
+  song-2   bars   8-15   e 0.85  02_Sour Times        drop-out    [full full]
+  song-3   bars  16-27   e 0.74  03_Strangers         groove-ride [groove inst full]
+  song-4   bars  28-35   e 0.65  07_Numb              straight    [full full]
+  song-5   bars  36-52   e 0.64  11_Glory Box         groove-ride [groove inst inst full]
 ```
+
+## Two styles
+
+`--style source` (the default) is described above and in [Source style](#source-style).
+
+`--style techno` is the original design: the album's drums cut into many half-bar to
+two-bar loops and laid over a **fully synthesized** ambient techno bed (kick, bass,
+hats, clap, drone, noise wash), arranged as one long build. It was the default until
+December 2026, when it was retired as the default because every piece came out
+sounding like the bed — same kick, same drone, same form — with the album reduced to
+short drum snippets and a texture layer 22 dB down. Measured on three albums, techno
+renders sat about twice as far from their source album (MFCC + octave-balance
+distance) as source renders do, and techno renders of *different* albums sat closer
+to each other (3.4) than the albums themselves do (5.7); source renders of different
+albums are about as far apart as the albums are (5.5). Everything from
+[The pipeline](#the-pipeline) down documents the techno style except where noted.
+
+## Source style
+
+* **Segments.** For every song, the best-looping bar-aligned windows of the *full
+  mix* (4 bars preferred, 2 where 4 won't loop; distinct passages) are cut from all
+  four Demucs stems at once. Drums are resampled to the target tempo; bass, other
+  and vocals are time-stretched with Rubber Band, so each song keeps its real key.
+  All stems of a window map onto the same sample count, so they stay in sync
+  (measured skew 0-5 ms). Stems are written with one gain per segment, never
+  normalized one by one: their balance against each other is the original mix.
+  Stems more than 24 dB under their segment's mix are Demucs bleed and are dropped.
+* **Running order.** The piece is split into sections of 16-32 seconds (whole 4-bar
+  phrases). Each section features one song, chosen in album order (songs with good
+  4-bar segments preferred; a duplicated title counts once).
+* **Scripts.** A section plays its song phrase by phrase through a script of stem
+  masks — `drums`, `groove` (drums+bass), `inst`, `full`, `music` (drums out),
+  `bare` (melodic part alone) — e.g. `build-in` = drums → groove → full → full,
+  `breakdown` = full → music → groove → full. A vocal phrase is heard at most twice.
+* **Energy** is mostly the featured song's own (onset rate, loudness, danceability,
+  ranked against the rest of the album) and only 30% an imposed arc. It sets how
+  many other songs' drum loops (1, 2 or 4 bars, high-passed as top loops) are
+  layered over the song, and a gentle 5 dB level swing.
+* **Harmony stays the record's.** Pitched stems from two different songs never sound
+  at once: songs change at section boundaries, and only drums cross them (the last
+  phrase of a section previews the next song's drums).
+* **Drums forward.** The featured song's drums sit +1.5 dB over its own mix, and a
+  song whose drums sit far back is lifted toward 3 dB under its segment mix (at most
+  +6 dB).
+* **Punch.** The album's own kicks (found in its drum stems by a low-band onset
+  detector) key a short 4 dB duck on the low end of the music bus, so the kick cuts
+  through the bass. The drum bus gets a +3 dB low shelf at 100 Hz and attack
+  enhancement but no parallel compression (it cost a third of the snare's snap);
+  the music bus loses 2.5 dB at 300 Hz.
+* **Master** is pulled halfway toward the album's own octave balance (measured from
+  the segments used) plus a modern low end (+4 dB at 63 Hz, +2.5 at 125), not toward
+  the dance-music reference the techno style uses. Then -14 LUFS, with peaks taken
+  down by an oversampled soft clipper first and the true-peak limiter only for the
+  last 2 dB (8 dB total cap): a limiter turns a whole hit down, a clipper only
+  rounds its top samples.
+* **Tempo** (auto) may land anywhere from 70 to 160 BPM in half-BPM steps, breaking
+  ties toward the album's median tempo, so a trip-hop record stays at its half-time
+  feel (Dummy: 75.5, not 151).
 
 ## Requirements
 
@@ -55,7 +113,7 @@ git clone https://github.com/jeffehobbs/distillery
 cd distillery
 python3.12 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
-./run.sh selftest          # 220+ checks; no album, network or models needed
+./run.sh selftest          # 250 checks; no album, network or models needed
 ```
 
 `run.sh` looks for an interpreter in this order: `$DISTILLERY_PYTHON`, `./.venv`, then

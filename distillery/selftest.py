@@ -1022,6 +1022,8 @@ def main():
     test_nightly_state()
     test_parallel_sizing()
     test_parallel_determinism()
+    test_source_style()
+    test_source_punch()
     print()
     if _FAILURES:
         print(f"{len(_FAILURES)} FAILED: {', '.join(_FAILURES)}")
@@ -1396,3 +1398,161 @@ def test_nightly_state():
                   nightly.recent_albums(days=0))
         finally:
             config.STATE_DB = original
+
+
+def _fake_segments(n_tracks=8, per_track=4, seed=5, dup_titles=False, wav=None):
+    rng = np.random.default_rng(seed)
+    segs = []
+    for t in range(1, n_tracks + 1):
+        title = f"song {(t + 1) // 2}" if dup_titles else f"song {t}"
+        for i in range(per_track):
+            stems = ["drums", "bass", "other"] + (["vocals"] if (t + i) % 2 else [])
+            segs.append({
+                "id": f"seg:{t:02d}_{i}", "kind": "segment", "track_no": t,
+                "track_name": f"{t:02d}_{title}", "out_bars": float(rng.choice([2.0, 4.0])),
+                "loopability": float(rng.uniform(0.3, 0.9)),
+                "stems": {st: (wav or {}).get(st, f"/dev/null/{t}_{i}_{st}.wav")
+                          for st in stems},
+                "song": {"onset_rate": float(rng.uniform(1, 6)),
+                         "loudness_lufs": float(rng.uniform(-20, -8)),
+                         "danceability": float(rng.uniform(0.5, 2.5))},
+            })
+    return segs
+
+
+def test_source_style():
+    print("\nsource style (the album itself, nothing synthesized)")
+    import json as _json
+    import tempfile
+    from . import arrange_source as A, social
+    saved = config.TARGET_BPM
+    segs, pool = _fake_segments(), _fake_pool(n_tracks=8, per_track=10)
+    bad_total = bad_grid = bad_order = bad_rep = bad_overlap = bad_pitch = 0
+    bad_vocal = bad_synth = 0
+    for bpm in (76.0, 108.0, 140.0):
+        config.set_tempo(bpm)
+        for seed in range(1, 21):
+            total = 40 + seed * 7
+            plan = A.build_source_plan(segs, pool, total_bars=total, seed=seed)
+            secs = plan.sections
+            bad_total += sum(x["bars"] for x in secs) != total
+            bad_grid += any(x["start_bar"] % 4 for x in secs)
+            tns = [x["track_no"] for x in secs]
+            bad_order += tns != sorted(tns) and len(set(tns)) == len(tns)
+            bad_rep += any(a == b for a, b in zip(tns, tns[1:]))
+            bad_overlap += bool(arrange.check_overlaps(plan) or
+                                arrange.check_self_overlaps(plan))
+            pitched = [e for e in plan.loop_events
+                       if e.kind == "stem" and e.stem in ("bass", "other", "vocals")]
+            for i, a in enumerate(pitched):
+                for b in pitched[i + 1:]:
+                    if a.track_no != b.track_no and a.bar < b.end_bar and b.bar < a.end_bar:
+                        bad_pitch += 1
+            uses = {}
+            for x in secs:
+                for ph in x["phrases"]:
+                    if "vocals" in ph["stems"]:
+                        uses[ph["segment"]] = uses.get(ph["segment"], 0) + 1
+            bad_vocal += any(v > config.SOURCE_VOCAL_MAX_PHRASES for v in uses.values())
+            bad_synth += any(b.kick or b.hats or b.clap or b.perc or b.sub or b.pad
+                             or b.wash for b in plan.bars)
+    n = 60
+    check(f"sections fill the piece exactly ({n} plans)", bad_total == 0, f"{bad_total} bad")
+    check("every song change lands on the 4-bar phrase grid", bad_grid == 0, f"{bad_grid}")
+    check("featured songs run in album order", bad_order == 0, f"{bad_order}")
+    check("no song is featured twice in a row", bad_rep == 0, f"{bad_rep}")
+    check("0 same-song / self overlaps (a segment's own stems excepted)",
+          bad_overlap == 0, f"{bad_overlap}")
+    check("pitched stems from two different songs never sound together",
+          bad_pitch == 0, f"{bad_pitch} clashes")
+    check(f"a vocal phrase is heard at most {config.SOURCE_VOCAL_MAX_PHRASES}x",
+          bad_vocal == 0, f"{bad_vocal}")
+    check("no synthesized voice is asked for anywhere", bad_synth == 0, f"{bad_synth}")
+
+    config.set_tempo(108.0)
+    a = arrange.plan_to_json(A.build_source_plan(segs, pool, total_bars=80, seed=9))
+    b = arrange.plan_to_json(A.build_source_plan(segs, pool, total_bars=80, seed=9))
+    check("a seed reproduces its source plan exactly", a == b)
+    dup = A.build_source_plan(_fake_segments(dup_titles=True), pool, total_bars=60, seed=2)
+    feat = {x["track_no"] for x in dup.sections}
+    check("of a duplicated title (an album with every song twice) only one copy is used",
+          feat <= {1, 3, 5, 7}, str(sorted(feat)))
+    g_far = A.drum_gain_db({"stem_db": {"drums": -14.0}})
+    g_near = A.drum_gain_db({"stem_db": {"drums": -1.0}})
+    check("drums sitting far back in their song are lifted, within the cap",
+          g_far == config.SOURCE_DRUMS_DB + config.SOURCE_DRUMS_MAX_LIFT_DB
+          and g_near == config.SOURCE_DRUMS_DB, f"{g_far:+.1f} / {g_near:+.1f} dB")
+    en = A.song_energies(segs)
+    check("song energies are album-relative, 0..1",
+          min(en.values()) >= 0 and max(en.values()) <= 1 and len(set(en.values())) > 3,
+          f"{min(en.values()):.2f}..{max(en.values()):.2f}")
+
+    bpms = [164.0, 94.1, 84.0, 77.0, 80.2, 89.1, 155.5, 152.2, 84.1, 136.0, 120.8]
+    cands = tuple(x / 2.0 for x in range(140, 321))
+    t = loops.choose_target_bpm(bpms, candidates=cands, prefer=float(np.median(bpms)))
+    check("auto tempo keeps a trip-hop album at its half-time feel (Dummy)",
+          abs(t - 75.5) < 1e-9, f"{t:g} BPM")
+
+    # render a small plan from real (synthetic) stem files
+    config.set_tempo(120.0)
+    with tempfile.TemporaryDirectory() as td:
+        n = int(round(4 * config.SEC_PER_BAR * config.SR))
+        tt = np.arange(n) / config.SR
+        r = np.random.default_rng(0)
+        kick = (np.sin(2 * np.pi * 55 * tt) * np.exp(-((tt % config.SEC_PER_BEAT) * 18)))
+        stems = {"drums": kick + 0.05 * r.normal(size=n) * ((tt % (config.SEC_PER_BEAT / 2)) < 0.03),
+                 "bass": 0.3 * np.sin(2 * np.pi * 82.4 * tt),
+                 "other": 0.2 * np.sin(2 * np.pi * 329.6 * tt),
+                 "vocals": 0.15 * np.sin(2 * np.pi * 440 * tt) * (np.sin(2 * np.pi * 0.5 * tt) > 0)}
+        wav = {}
+        for k, v in stems.items():
+            wav[k] = str(Path(td) / f"{k}.wav")
+            audio.write(wav[k], np.stack([v, v], 1).astype(np.float32), subtype="FLOAT")
+        dpool = [dict(l, wav=wav["drums"], out_bars=4.0) for l in _fake_pool(4, 3)]
+        plan = A.build_source_plan(_fake_segments(4, 2, wav=wav), dpool, total_bars=24,
+                                   seed=4)
+        master, info = render.render(plan, None, verbose=False, return_stems=True)
+        check("source render is finite and at the loudness target",
+              np.all(np.isfinite(master)) and abs(info["lufs"] - config.MASTER_LUFS) < 1.0,
+              f"{info['lufs']} LUFS")
+        st = info["stems"]
+        check("source render has no synthesized bed",
+              not np.any(st["bed"]) and not np.any(st["atmos"]))
+        check("source render carries the album's pitched stems on their own bus",
+              "music" in st and audio.dbfs(st["music"]) > -40,
+              f"{audio.dbfs(st['music']):.1f} dBFS")
+        check("info records the style", info.get("style") == "source")
+        txt = social.post_text({"artist": "A", "album": "B"}, info, plan)
+        check("the post says what it is now", "own stems" in txt and "techno" not in txt,
+              txt.splitlines()[1])
+    config.set_tempo(saved)
+
+
+def test_source_punch():
+    print("\nsource style punch (kick-keyed duck, clip before limit)")
+    sr = config.SR
+    beat = 0.5
+    n = int(8 * beat * sr)
+    t = np.arange(n) / sr
+    x = np.zeros(n)
+    kicks = [i * beat for i in range(8)]
+    for k in kicks:                 # kicks: big 55 Hz thumps on every beat
+        m = t >= k
+        x[m] += np.sin(2 * np.pi * 55 * (t[m] - k)) * np.exp(-(t[m] - k) * 25)
+    for k in kicks:                 # snare bodies / ghost notes: weaker low content on the &
+        m = t >= k + beat / 2
+        x[m] += 0.25 * np.sin(2 * np.pi * 90 * (t[m] - k - beat / 2)) * np.exp(-(t[m] - k - beat / 2) * 40)
+    st = np.stack([x, x], 1).astype(np.float32)
+    found = audio.kick_onsets(st, sr)
+    hits = sum(any(abs(f - k) < 0.02 for f in found) for k in kicks)
+    check("kick detector finds the kicks and not the ghost notes",
+          hits >= 7 and len(found) <= 9, f"{hits}/8 kicks, {len(found)} onsets")
+    y = np.stack([np.sin(2 * np.pi * 100 * t) * 1.6] * 2, 1).astype(np.float32)
+    c = audio.clip_peaks(y, -1.0, knee_db=3.0)
+    check("clip_peaks holds the ceiling", audio.peak_dbfs(c) <= -0.8,
+          f"{audio.peak_dbfs(c):.2f} dBFS")
+    quiet = (y * 0.3).astype(np.float32)
+    check("clip_peaks leaves material under the knee untouched",
+          np.array_equal(audio.clip_peaks(quiet, -1.0, knee_db=3.0), quiet))
+    check("no parallel compression on the source drum bus (it ate the snare snap)",
+          config.SOURCE_LOOP_PARALLEL == 0.0)

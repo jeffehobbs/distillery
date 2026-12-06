@@ -71,6 +71,8 @@ class LoopEvent:
     role: str = ""                # "lead": the album's drums, featured (intro / coda)
     sweep_from_hz: float = 0.0    # >0: lowpass opens from here to lpf_hz over the event
     band: str = ""                # "radio": band-limited 300 Hz-3 kHz, a distant tease
+    stem: str = ""                # source style: which stem of a segment this is
+    group: str = ""               # source style: the segment it belongs to
 
     @property
     def end_bar(self):
@@ -99,6 +101,8 @@ class Plan:
     kit: dict = None              # this run's synth kit and groove (techno.kit_design)
     fills: list = field(default_factory=list)   # phrase-end fills
     lead: dict = None             # the loop featured in the intro / coda
+    style: str = "techno"         # "techno" (synth bed) or "source" (the album itself)
+    features: list = None         # source style: the song featured in each section
 
 
 # Forms. Each is a list of (name, bars, e_start, e_end, lanes, flags); the bar
@@ -1029,6 +1033,8 @@ def check_overlaps(plan):
         for b in evs[i + 1:]:
             if b.bar >= a.end_bar:
                 continue
+            if a.group and a.group == b.group:
+                continue          # one segment's own stems: that IS the song
             if a.bar < b.end_bar and b.bar < a.end_bar and a.track_no == b.track_no:
                 bad.append((a.loop_id, b.loop_id, a.bar, b.bar))
     return bad
@@ -1055,15 +1061,25 @@ def report(plan, meta=None):
                  f"({plan.total_bars * config.SEC_PER_BAR:.1f}s)   "
                  f"form '{plan.form}' ({len(plan.sections)} sections)"
                  + (f"   {plan.ideas} distinct ideas" if plan.ideas else "") + "   "
-                 f"key {plan.key} {plan.key_scale}   "
-                 f"{'chords' if plan.chords else 'drone (no chords)'}   "
-                 f"seed {plan.seed}")
+                 + ("" if getattr(plan, "style", "techno") == "source" else
+                    f"key {plan.key} {plan.key_scale}   "
+                    f"{'chords' if plan.chords else 'drone (no chords)'}   ")
+                 + f"seed {plan.seed}")
     if plan.bass:
         b = plan.bass
         lines.append(f"bass: {b['pattern']} pattern, degrees {b['degrees']}, "
                      f"drive {b['drive']:g}, lpf {b['lpf_hz']:g} Hz"
                      + (f", glide {b['glide_ms']:g}ms" if b['glide_ms'] else "")
                      + (", octave up" if b['octave'] == 0 else ""))
+    if getattr(plan, "style", "techno") == "source":
+        lines.append(f"style: source (the album itself, no synthesized bed)   "
+                     f"intro {plan.intro}   ending {plan.ending}")
+        lines.append("running order:")
+        for s in plan.sections:
+            masks = " ".join(p["mask"] for p in s.get("phrases", []))
+            lines.append(f"  {s['name']:<8} bars {s['start_bar']:>3}-"
+                         f"{s['start_bar'] + s['bars'] - 1:<4} e {s['energy_start']:.2f}  "
+                         f"{s['track_name'][:30]:<30}  {s['script']:<11} [{masks}]")
     lines.append(f"shape: {plan.form}/{plan.variant}   intro {plan.intro}"
                  + (f" (featuring {plan.lead['track_name'][:30]})" if plan.lead else "")
                  + f"   ending {plan.ending}")
@@ -1130,6 +1146,8 @@ def plan_to_json(plan):
          "form": plan.form, "ideas": plan.ideas, "bass": plan.bass,
          "variant": plan.variant, "intro": plan.intro, "ending": plan.ending,
          "kit": plan.kit, "fills": plan.fills, "lead": plan.lead,
+         "style": getattr(plan, "style", "techno"),
+         "features": getattr(plan, "features", None),
          "sections": plan.sections, "fx_events": plan.fx_events,
          "bars": [asdict(b) for b in plan.bars],
          "loop_events": [asdict(e) for e in plan.loop_events]}

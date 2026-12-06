@@ -183,10 +183,94 @@ MASTER_TILT_LOW_DB = -2.0
 
 # Demucs
 DEMUCS_MODEL = "htdemucs"
-# Stems written to disk. Demucs computes all four regardless, so keeping
-# "other" (horns/guitar/keys — everything that is not drums/bass/vocals) is
-# free compute; it feeds the texture layer.
-WANT_STEMS = ("drums", "other")
+# Stems written to disk. Demucs computes all four regardless, so keeping them all is
+# free compute (only disk, and nightly prunes stems after a run). The techno style
+# uses drums + "other" (its texture layer); the source style uses all four.
+WANT_STEMS = ("drums", "bass", "other", "vocals")
+
+# --- style. "source" (the default since 2026-12) builds the piece out of the album
+# itself: each section is one of the album's songs, in album order, played back from
+# its own time-aligned stems and taken apart and put back together, with other
+# songs' drums layered on top. Nothing is synthesized. "techno" is the original
+# design — the album's drums cut into small loops over a synthesized ambient techno
+# bed — kept for `--style techno`.
+# Why: every techno-style piece sounded like the bed (same kick, same drone, same
+# form), with the album reduced to half-bar drum snippets and a -22 dB texture.
+STYLE = (os.environ.get("DISTILLERY_STYLE") or "source").lower()
+STYLES = ("source", "techno")
+SOURCE_STEMS = ("drums", "bass", "other", "vocals")
+# Segment windows: whole phrases of the song, 4 bars preferred, 2 where 4 won't loop.
+SEGMENT_BAR_SIZES = (4.0, 2.0)
+SEGMENTS_PER_SIZE = 3
+SEGMENT_CUT_VERSION = 1
+# A stem more than this far under its segment's mix is Demucs bleed, not a part.
+SEGMENT_STEM_FLOOR_DB = -24.0
+# Drum loops for layering other songs' drums over the featured song: longer than the
+# techno style's, so they carry a real groove (and its fills) rather than a stutter.
+SOURCE_DRUM_BAR_SIZES = (1.0, 2.0, 4.0)
+# How long each featured song gets, in seconds (rounded to whole 4-bar phrases, at
+# least 8 bars). Chosen in time, not bars, so a slow record isn't rushed through.
+SOURCE_SECTION_SECONDS = (16, 24, 24, 32, 32)
+# Auto tempo for the source style may land anywhere in this range (the techno style
+# keeps to the multiples of 4 that give an exact 9:00). A slow record stays slow.
+SOURCE_BPM_RANGE = (70, 160)
+# The section's energy is mostly the featured SONG's (its onset rate, loudness,
+# danceability, relative to the rest of the album) and only partly an imposed arc.
+SOURCE_SONG_ENERGY_WEIGHT = 0.7
+# Level swing from the energy curve. The album's own dynamics (stems dropping in and
+# out, quiet songs next to loud ones) already move; this only shapes them.
+SOURCE_MACRO_RANGE_DB = 5.0
+# The featured song's drums sit a little forward of its original mix: the user asked
+# for more drums, and the drum bus loses a little to its de-mud and soft clip.
+SOURCE_DRUMS_DB = float(os.environ.get("DISTILLERY_SOURCE_DRUMS_DB", 1.5))
+# ...and songs whose drums sit far back in their own mix are lifted toward this level
+# relative to the segment's mix, by at most SOURCE_DRUMS_MAX_LIFT_DB. Measured before
+# this: the drum bus ran 5.5-6 dB under the master and 3-10 dB behind the rest of the
+# song (Glory Box: 10 dB) — the album's balance, but not "more drums".
+SOURCE_DRUMS_TARGET_REL_DB = -3.0
+SOURCE_DRUMS_MAX_LIFT_DB = 6.0
+# Other songs' drum loops, layered over the featured song: well under its own drums.
+SOURCE_TOP_DB = float(os.environ.get("DISTILLERY_SOURCE_TOP_DB", -10.0))
+# A looped vocal phrase gets grating fast: each vocal segment may be heard in at most
+# this many phrases over the whole piece.
+SOURCE_VOCAL_MAX_PHRASES = 2
+# Master EQ for the source style pulls toward the ALBUM's own octave balance (measured
+# from its segments), not toward the dance-music reference.
+SOURCE_TONAL_STRENGTH = 0.5
+
+# --- source-style punch (user 2026-12-06: "sounds a little flat"). Measured against
+# the original passages, the renders kept their transient dynamics; what they lacked
+# was low-end weight (30-60 Hz sat 10-13 dB under the old synth-kick renders and under
+# modern dance mixes, the 200-500 Hz low-mids ran hotter than the kick band) and two
+# stages were costing snap: parallel compression (snare snap 9.6 -> 7.3 dB on On The
+# Corner) and up to 5-6 dB of limiting on peaky albums.
+SOURCE_LOOP_PARALLEL = 0.0
+# the album's own kicks key a short duck on the music bus's LOW band, so the kick
+# cuts through the bass instead of sitting on top of it
+SOURCE_KICK_DUCK_DB = float(os.environ.get("DISTILLERY_KICK_DUCK_DB", 4.0))
+SOURCE_KICK_DUCK_HIGH_DB = 0.5
+SOURCE_KICK_DUCK_SPLIT_HZ = 220.0
+SOURCE_KICK_DUCK_RELEASE_MS = 120.0
+# drum bus: weight under the kick, a little more attack
+SOURCE_DRUM_LOW_SHELF = (100.0, 3.0)
+SOURCE_LOOP_TRANSIENT = 0.5
+# music bus: the low-mids where boxiness lives
+SOURCE_MUSIC_DEMUD = (300.0, -2.5)
+# the album's tonal balance, but with a modern low end: added to the measured target
+# (dB rel the 1 kHz octave) before the master EQ pulls toward it
+SOURCE_TONAL_TILT = {63: 4.0, 125: 2.5, 250: -1.0, 500: -0.5}
+# Peaks come down in two stages: an oversampled soft clipper first (it rounds only
+# the top samples of a hit and leaves the attack envelope alone), then the limiter
+# takes the last SOURCE_LIMIT_SHARE_DB. Capping the limiter alone at 3 dB kept the
+# punch but left peaky albums at -17.5 to -19.6 LUFS, 5 dB under everything else in
+# a feed.
+SOURCE_LIMIT_SHARE_DB = 2.0
+# Because the clipper does most of it, the total cap can be higher than the techno
+# style's: measured, 8 dB (6 clipped + 2 limited) cost 0.2-0.3 dB of transient
+# prominence vs 6 dB and brought Kid Koala / Lounge Lizards from -16.1 / -16.6 LUFS
+# to -14.3 / -14.7.
+SOURCE_MAX_GR_DB = 8.0
+SOURCE_CLIP_KNEE_DB = 3.0
 
 # --- video + posting (see video.py, poster.py). Both optional.
 VIDEO_DIR = DATA_DIR / "videos"

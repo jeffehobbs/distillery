@@ -23,13 +23,16 @@ def make_video(wav_path, meta, info, plan, out_dir=None, crf=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     artist = (meta or {}).get("artist") or "unknown"
     album = (meta or {}).get("album") or "unknown"
-    key = f"{info.get('key')} {info.get('key_scale')}".strip()
+    # the source style keeps every song in its own key, so one key would be a lie
+    key = ("" if info.get("style") == "source"
+           else f"{info.get('key')} {info.get('key_scale')}".strip())
     mins = int(info["duration_s"] // 60)
     secs = int(round(info["duration_s"] % 60))
     title_lines = [artist, album]
     # One line, space-separated: no bullet character, because a display font like
     # Kabel has no glyph for it and ffmpeg renders the missing glyph as a box.
-    meta_lines = [f"{info['bpm']:g} BPM   {key}   {mins}:{secs:02d}   "
+    meta_lines = [f"{info['bpm']:g} BPM   " + (f"{key}   " if key else "")
+                  + f"{mins}:{secs:02d}   "
                   f"{info['songs_used']} songs   {info['loop_events']} loops"]
     mp4 = out_dir / (wav_path.stem + ".mp4")
     return video.build(wav_path, title_lines, meta_lines, mp4, crf=crf)

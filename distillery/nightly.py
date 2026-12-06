@@ -184,6 +184,25 @@ def prune(slug, keep_days=None, verbose=True):
                             print(f"  aged out {f.name} ({n / 1e6:.0f} MB)")
                 except OSError:
                     pass
+        # Source-style segments are full-length float stems (~1 GB for an 11-track
+        # album at a slow tempo), unlike the drum-loop pools, which are small and stay.
+        # Other albums' segments age out with the renders; this album's are kept so
+        # `rearrange` still works on it.
+        for idx in sorted(config.RETIMED_DIR.glob("*/*/segments.json")):
+            try:
+                if idx.parents[1].name == slug or idx.stat().st_mtime >= cutoff:
+                    continue
+                n = 0
+                for f in idx.parent.glob("*_seg_*.wav"):
+                    n += f.stat().st_size
+                    f.unlink()
+                idx.unlink()
+                freed += n
+                if verbose and n:
+                    print(f"  aged out segments for {idx.parents[1].name} "
+                          f"({n / 1e6:.0f} MB)")
+            except OSError:
+                pass
     return freed
 
 

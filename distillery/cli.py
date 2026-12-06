@@ -1,4 +1,5 @@
-"""distillery CLI — one album in, one nine-minute ambient techno track out.
+"""distillery CLI — one album in, one track out, made from the album itself
+(or, with --style techno, the album's drums over a synthesized ambient techno bed).
 
     python -m distillery remix --album "Boards of Canada - Geogaddi"
     python -m distillery remix --url "https://…playlist…"
@@ -17,8 +18,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import (analyze, arrange, audio, config, download, fx, library,
-               loops as loopmod, parallel, render, stems)
+from . import (analyze, arrange, arrange_source, audio, config, download, fx,
+               library, loops as loopmod, parallel, render, segments as segmod, stems)
 
 
 def _album_dir_for(args):
@@ -68,6 +69,10 @@ def _apply_overrides(args):
     if getattr(args, "drone_db", None) is not None:
         config.DRONE_LEVEL_DB = float(args.drone_db)
         print(f"  drone level: {config.DRONE_LEVEL_DB:+.1f} dB")
+    style = getattr(args, "style", None)
+    if style:
+        config.STYLE = style
+    print(f"  style: {config.STYLE}")
     for knob in ("variant", "intro", "ending", "groove"):
         val = getattr(args, knob, None)
         if val:
@@ -116,7 +121,7 @@ def default_remix_args(**over):
     base = dict(library=None, album=None, url=None, local=None, slug=None,
                 artist=None, album_name=None, limit=None, bars=None, length=None,
                 minutes=None, exposure=None, bpm="auto", seed=None,
-                bar_sizes=list(config.LOOP_BAR_SIZES),
+                bar_sizes=None, style=None,
                 per_size=config.LOOPS_PER_SIZE, mp3=False, chords=False,
                 drone_db=None, texture_db=None, loops_db=None, workers=None,
                 no_texture=False, keep_source_loops=False, force_download=False,
@@ -158,7 +163,16 @@ def run_remix(args):
 
     if str(getattr(args, "bpm", "auto")).lower() == "auto":
         bpms = [t["bpm"] for t in tracks]
-        chosen = loopmod.choose_target_bpm(bpms)
+        # half-BPM steps: a half-time twin (75.5 for 151) must be a candidate too,
+        # or the tie-break toward the album's own tempo never gets a say
+        lo, hi = config.SOURCE_BPM_RANGE
+        cands = (tuple(x / 2.0 for x in range(2 * lo, 2 * hi + 1))
+                 if config.STYLE == "source" else None)
+        prefer = None
+        if cands:
+            import statistics
+            prefer = statistics.median(b for b in bpms if b and b > 0)
+        chosen = loopmod.choose_target_bpm(bpms, candidates=cands, prefer=prefer)
         config.set_tempo(chosen)
         mean_st, worst_st = loopmod.semitones_for(bpms, chosen)
         m120, w120 = loopmod.semitones_for(bpms, 120.0)
@@ -180,9 +194,12 @@ def run_remix(args):
 
     print(f"\n== 3/6 loop extraction + retime to {config.TARGET_BPM:g} BPM")
     _t = time.time()
+    source = config.STYLE == "source"
+    sizes = tuple(args.bar_sizes or (config.SOURCE_DRUM_BAR_SIZES if source
+                                     else config.LOOP_BAR_SIZES))
     pool = loopmod.extract_album_loops(
         tracks, slug, force=args.force_loops,
-        bar_sizes=tuple(args.bar_sizes), per_size=args.per_size,
+        bar_sizes=sizes, per_size=args.per_size,
         keep_source_loops=args.keep_source_loops)
     timings["loops"] = round(time.time() - _t, 1)
     print(f"  loops: {timings['loops']:.1f}s")
@@ -192,8 +209,17 @@ def run_remix(args):
     print(f"  pool: {len(pool)} loops from {len(by_track)} songs "
           f"(min {min(by_track.values())}, max {max(by_track.values())} per song)")
 
+    segs = []
+    if source:
+        segs = segmod.extract_album_segments(tracks, slug, force=args.force_loops)
+        n_seg_songs = len({x["track_no"] for x in segs})
+        print(f"  segments: {len(segs)} from {n_seg_songs} songs (aligned stems)")
+        if n_seg_songs < 2:
+            print("  !! fewer than 2 songs gave segments — falling back to --style techno")
+            source = False
+            config.STYLE = "techno"
     texture_pool = []
-    if not args.no_texture and config.TEXTURE_ENABLED:
+    if not source and not args.no_texture and config.TEXTURE_ENABLED:
         texture_pool = loopmod.extract_album_texture(tracks, slug,
                                                      force=args.force_loops)
         if texture_pool:
@@ -209,10 +235,14 @@ def run_remix(args):
         print(f"  material: {ideas} distinct ideas in {len(pool)} loops -> "
               f"{total_bars} bars ({total_bars * config.SEC_PER_BAR:.0f}s) "
               f"at {args.exposure or config.EXPOSURE_BARS:g} bars of exposure each")
-    plan = arrange.build_plan(pool, key=key, key_scale=scale,
-                              total_bars=total_bars, seed=args.seed,
-                              chords=args.chords, form=form, ideas=ideas,
-                              texture_pool=texture_pool)
+    if source:
+        plan = arrange_source.build_source_plan(segs, pool, key=key, key_scale=scale,
+                                                total_bars=total_bars, seed=args.seed)
+    else:
+        plan = arrange.build_plan(pool, key=key, key_scale=scale,
+                                  total_bars=total_bars, seed=args.seed,
+                                  chords=args.chords, form=form, ideas=ideas,
+                                  texture_pool=texture_pool)
     bad = arrange.check_overlaps(plan)
     selfbad = arrange.check_self_overlaps(plan)
     print(arrange.report(plan, meta))
@@ -402,11 +432,22 @@ def cmd_arrange_only(args):
     total_bars, form, ideas = arrange.resolve_length(
         pool, mode=args.length, bars=args.bars, minutes=args.minutes,
         exposure=args.exposure)
-    tex_idx = loopmod.texture_index(slug)
-    texture_pool = json.loads(tex_idx.read_text()) if tex_idx.exists() else []
-    plan = arrange.build_plan(pool, key=key, key_scale=scale, total_bars=total_bars,
-                              seed=args.seed, chords=args.chords, form=form,
-                              ideas=ideas, texture_pool=texture_pool)
+    seg_idx = segmod.segments_index(slug)
+    segs = json.loads(seg_idx.read_text()) if seg_idx.exists() else []
+    if config.STYLE == "source" and len({x["track_no"] for x in segs}) >= 2:
+        cut = set(config.SOURCE_DRUM_BAR_SIZES)
+        drum = [l for l in pool if float(l.get("src_bars", 1)) in cut] or pool
+        plan = arrange_source.build_source_plan(segs, drum, key=key, key_scale=scale,
+                                                total_bars=total_bars, seed=args.seed)
+    else:
+        if config.STYLE == "source":
+            print("  no segments cached for this tempo — arranging --style techno")
+            config.STYLE = "techno"
+        tex_idx = loopmod.texture_index(slug)
+        texture_pool = json.loads(tex_idx.read_text()) if tex_idx.exists() else []
+        plan = arrange.build_plan(pool, key=key, key_scale=scale, total_bars=total_bars,
+                                  seed=args.seed, chords=args.chords, form=form,
+                                  ideas=ideas, texture_pool=texture_pool)
     print(arrange.report(plan, meta))
     if arrange.check_overlaps(plan) or arrange.check_self_overlaps(plan):
         raise SystemExit("!! overlap rule violated")
@@ -490,13 +531,17 @@ def cmd_list(args):
 
 def _shape_args(p):
     """Force one of the per-run shape choices instead of rolling it from the seed."""
-    from . import arrange as _a, techno as _t
+    from . import arrange as _a, arrange_source as _s, techno as _t
+    p.add_argument("--style", choices=config.STYLES, default=None,
+                   help=f"source: built from the album's own stems, nothing "
+                        f"synthesized; techno: the album's drums over a synthesized "
+                        f"ambient techno bed (default {config.STYLE})")
     p.add_argument("--variant", choices=sorted({v for f in _a.VARIANTS.values()
                                                 for v in f}),
-                   help="form variant (default: rolled from the seed)")
-    p.add_argument("--intro", choices=sorted(_a.INTRO_STYLES),
+                   help="techno form variant (default: rolled from the seed)")
+    p.add_argument("--intro", choices=sorted(set(_a.INTRO_STYLES) | set(_s.INTRO_STYLES)),
                    help="how the piece opens (default: rolled from the seed)")
-    p.add_argument("--ending", choices=sorted(_a.ENDINGS),
+    p.add_argument("--ending", choices=sorted(set(_a.ENDINGS) | set(_s.ENDINGS)),
                    help="how the piece lands (default: rolled from the seed)")
     p.add_argument("--groove", choices=sorted(_t.GROOVES),
                    help="synth kick pattern; 'none' leaves the album's drums alone "
@@ -505,8 +550,8 @@ def _shape_args(p):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="distillery",
-                                description="Remix a whole album into one 9-minute "
-                                            "ambient techno track.")
+                                description="Distill a whole album into one track "
+                                            "made from the album itself.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("remix", help="full pipeline")
@@ -538,8 +583,9 @@ def main(argv=None):
                    help="target tempo: 'auto' (default) picks the tempo needing the "
                         "least resampling for this album, or give a number e.g. 128")
     r.add_argument("--seed", type=int, help="arrangement seed (reproducible runs)")
-    r.add_argument("--bar-sizes", type=float, nargs="+", default=list(config.LOOP_BAR_SIZES),
-                   help="loop lengths in bars (default 0.5 1 2)")
+    r.add_argument("--bar-sizes", type=float, nargs="+", default=None,
+                   help="drum loop lengths in bars (default 1 2 4 for --style source, "
+                        "0.5 1 2 for --style techno)")
     r.add_argument("--per-size", type=int, default=config.LOOPS_PER_SIZE,
                    help="loops kept per track per size")
     r.add_argument("--mp3", action="store_true", help="also write a 320k mp3")
